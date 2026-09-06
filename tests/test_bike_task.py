@@ -1,0 +1,198 @@
+import importlib.util
+import sys
+import threading
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+
+class _EncodedFrame:
+    def tobytes(self):
+        return b"jpeg"
+
+
+def _load_bike_task():
+    cv2_stub = types.ModuleType("cv2")
+    cv2_stub.VideoCapture = lambda *args: None
+    cv2_stub.FONT_HERSHEY_SIMPLEX = 0
+    cv2_stub.circle = lambda frame, *args, **kwargs: frame
+    cv2_stub.line = lambda frame, *args, **kwargs: frame
+    cv2_stub.putText = lambda frame, *args, **kwargs: frame
+    cv2_stub.polylines = lambda frame, *args, **kwargs: frame
+    cv2_stub.imencode = lambda *args, **kwargs: (True, _EncodedFrame())
+
+    sklearn_stub = types.ModuleType("sklearn")
+    cluster_stub = types.ModuleType("sklearn.cluster")
+    cluster_stub.KMeans = object
+    sklearn_stub.cluster = cluster_stub
+
+    serial_stub = types.ModuleType("serial")
+    serial_stub.Serial = object
+
+    replacements = {
+        "cv2": cv2_stub,
+        "sklearn": sklearn_stub,
+        "sklearn.cluster": cluster_stub,
+        "serial": serial_stub,
+    }
+    original_modules = {name: sys.modules.get(name) for name in replacements}
+    sys.modules.update(replacements)
+    try:
+        module_path = Path(__file__).resolve().parents[1] / "bike_task.py"
+        spec = importlib.util.spec_from_file_location("bike_task_under_test", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for name, original_module in original_modules.items():
+            if original_module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original_module
+
+
+bike_task = _load_bike_task()
+
+
+class _SerialRecorder:
+    def __init__(self):
+        self.writes = []
+
+    def write(self, data):
+        self.writes.append(data)
+
+    def flushOutput(self):
+        return None
+
+
+class BikeTaskTests(unittest.TestCase):
+    def make_bike(self):
+        bike = bike_task.Bike_class.__new__(bike_task.Bike_class)
+        bike.img_size = (640, 480)
+        bike.dynamic_center_x = 320
+        bike.bike_args = SimpleNamespace(find_current_x_delta_x=160)
+        bike.leftx_mean = 180
+        bike.rightx_mean = 460
+        bike.left_detect_sign = 0
+        bike.right_detect_sign = 0
+        return bike
+
+    def test_find_current_x_uses_bottom_and_rejects_empty_regions(self):
+        bike = self.make_bike()
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.edges[0:80, 200] = 255
+        self.assertFalse(bike.img_find_current_x())
+        self.assertEqual(bike.leftx_mean, 180)
+        self.assertEqual(bike.rightx_mean, 460)
+
+        bike.edges[400:480, 200] = 255
+        bike.edges[400:480, 420] = 255
+        self.assertTrue(bike.img_find_current_x())
+        self.assertLessEqual(abs(bike.leftx_mean - 200), 2)
+        self.assertLessEqual(abs(bike.rightx_mean - 420), 2)
+
+    def test_hough_filter_leaves_final_error_decision_to_sliding_windows(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.double_line_sign = 0
+        bike.line_points_x = [200]
+        bike.left_line_x = []
+        bike.right_line_x = []
+        bike.warp_img = None
+        bike.y = 160
+        bike.error_flag = 1
+
+        self.assertTrue(bike.img_HoughLines_filter())
+        self.assertEqual(bike.error_flag, 1)
+        self.assertEqual(bike.left_detect_sign, 1)
+        self.assertEqual(bike.right_detect_sign, 0)
+
+    def test_sliding_windows_keeps_previous_fit_when_one_side_is_missing(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.task = 0
+        bike.y = 160
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.edges[:, 200] = 255
+        bike.leftx_mean = 200
+        bike.rightx_mean = 420
+        bike.left_fit = None
+        bike.right_fit = np.array([0.0, 0.0, 420.0])
+        previous_right_fit = bike.right_fit.copy()
+        bike.left_point_source = None
+        bike.right_point_source = (420, 160)
+        bike.error_flag = 1
+        bike.point_reverse_perspective = lambda point: (int(point[0]), int(point[1]))
+
+        self.assertTrue(bike.img_swap_windows())
+        self.assertEqual(bike.error_flag, 0)
+        self.assertIsNotNone(bike.left_fit)
+        np.testing.assert_array_equal(bike.right_fit, previous_right_fit)
+
+    def test_sliding_windows_fails_when_center_has_no_usable_fit(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.task = 0
+        bike.y = 160
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.left_fit = None
+        bike.right_fit = None
+        bike.error_flag = 0
+        bike.point_reverse_perspective = lambda point: point
+
+        self.assertFalse(bike.img_swap_windows())
+        self.assertEqual(bike.error_flag, 1)
+
+    def test_speed_bump_must_clear_before_stop_line_can_trigger(self):
+        bike = self.make_bike()
+        bike.task = 5
+        bike.ser = _SerialRecorder()
+        bike.bike_args = SimpleNamespace(speedup_data=b"speed", stop_line=b"stop")
+        bike.wait_speed_bump_clear_flag = 0
+        bike.stop_line_times = 0
+        bike.img_yellow_line_detect = lambda: True
+
+        self.assertTrue(bike.speed_bump_detect_task())
+        self.assertEqual(bike.task, 6)
+        self.assertEqual(bike.ser.writes, [b"speed"])
+        self.assertFalse(bike.stop_line_detect_task())
+        self.assertEqual(bike.ser.writes, [b"speed"])
+
+        bike.img_yellow_line_detect = lambda: False
+        self.assertFalse(bike.stop_line_detect_task())
+        self.assertEqual(bike.wait_speed_bump_clear_flag, 0)
+
+        bike.img_yellow_line_detect = lambda: True
+        self.assertTrue(bike.stop_line_detect_task())
+        self.assertEqual(bike.task, 7)
+        self.assertEqual(bike.ser.writes, [b"speed", b"stop"])
+
+    def test_debug_stream_binds_only_to_loopback(self):
+        bike = self.make_bike()
+        bike.img = None
+        bike.warp_img = None
+        bike.edges = None
+        bike.left_fit = None
+        bike.right_fit = None
+        bike.state = bike_task.State.center
+        bike.task = 0
+        bike.error_flag = 0
+        bike.x_error = 0
+        bike.debug_stream_server = None
+        bike.debug_stream_thread = None
+        bike.debug_stream_frame = None
+        bike.debug_stream_lock = threading.Lock()
+
+        self.assertTrue(bike.start_debug_stream(0))
+        try:
+            self.assertEqual(bike.debug_stream_server.server_address[0], "127.0.0.1")
+            self.assertTrue(bike.update_debug_stream())
+        finally:
+            bike.stop_debug_stream()
+
+
+if __name__ == "__main__":
+    unittest.main()
