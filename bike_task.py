@@ -308,63 +308,42 @@ class Bike_class:
 
 
     def img_HoughLines_filter(self):#根据霍夫直线检测结果以及当前状态分类检测出的x坐标，并且根据当前不同的状态去求平均值
-                                    #并且判断寻线标志和车道线检测标志是否成功，设置相应的变量状态
-        #过滤后属于左右线的x坐标
+                                    #这里只判断本步骤是否粗定位成功，最终error_flag由滑动窗口拟合结果决定
         self.left_line_x.clear()
         self.right_line_x.clear()
-        if len(self.line_points_x) != 0:
-            for point_x in self.line_points_x:
-                #如果x坐标小于动态中线线x坐标，并且x坐标大于动态中线左侧阈值（动态中线x-寻找左右线时的横向距离范围），则认为是左线
-                if point_x < self.dynamic_center_x and point_x > (self.dynamic_center_x - self.bike_args.find_current_x_delta_x):
-                    self.left_line_x.append(point_x)
-                    #以（x坐标，目标x的y坐标）为圆心，5为半径画圆
-                    cv2.circle(self.warp_img, (point_x,self.y), radius=5, color=(255, 255, 255), thickness=-1)
-                elif point_x > self.dynamic_center_x and point_x < (self.dynamic_center_x + self.bike_args.find_current_x_delta_x):
-                    self.right_line_x.append(point_x)
-                    cv2.circle(self.warp_img, (point_x,self.y), radius=5, color=(255, 255, 255), thickness=-1)
-            #如果当前状态在左范围或者同时检测到双线
-            if self.state == State.left or self.state == State.left_to_center or self.state == State.center or self.double_line_sign == 1:
-                #成功检测到了y=90的时x坐标在左侧的直线
-                if len(self.left_line_x) != 0:
-                    #求所有x坐标的平均值
-                    self.leftx_mean = int(np.mean(self.left_line_x))
-                    #画出这条竖线
-                    cv2.line(self.warp_img, (self.leftx_mean, 0), (self.leftx_mean, 480), (255, 0, 0), 3)
-                    #寻线错误标志变为成功（0）
-                    self.error_flag = 0
-                    print(f"左巡线错误解除self.error_flag:{self.error_flag}")
-                    #设置左车道线检测标志为成功检测
-                    self.left_detect_sign = 1
-                else:
-                    if self.double_line_sign == 0:#如果不是双线检测模式，状态在左侧但是没有检测到左直线，则设置错误标志
-                        
-                        self.error_flag = 1
-                        print(f"左侧没有检测到左直线self.error_flag:{self.error_flag}")
-                    else:#是双线检测模式，状态无法确定，没有检测到左直线，则左直线检测标志设为失败0
-                        self.left_detect_sign = 0#清楚左车道线检测标志
+        self.left_detect_sign = 0
+        self.right_detect_sign = 0
 
-                
-            if self.state == State.right or self.state == State.right_to_center or self.state == State.center or self.double_line_sign == 1:
-                if len(self.right_line_x) != 0:
-                    self.rightx_mean = int(np.mean(self.right_line_x))
-                    cv2.line(self.warp_img, (self.rightx_mean, 0), (self.rightx_mean, 480), (255, 0, 0), 3)
-                    
-                    self.error_flag = 0
-                    print(f"右巡线错误解除self.error_flag:{self.error_flag}")
-                    self.right_detect_sign = 1
-                else:
-                    if self.double_line_sign == 0:
-                        
-                        self.error_flag = 1
-                        print(f"右侧没有检测到右直线self.error_flag:{self.error_flag}")
-                        if len(self.left_line_x) != 0:
-                            self.error_flag = 0
-                    else:
-                        self.right_detect_sign = 0
-        else:
-            #将寻线错误标志设为失败1
-            self.error_flag = 1
-            print(f"找不到直线self.error_flag:{self.error_flag}")
+        for point_x in self.line_points_x:
+            # 如果x坐标位于动态中线左右搜索范围内，则分别归入左右车道线候选。
+            if point_x < self.dynamic_center_x and point_x > (self.dynamic_center_x - self.bike_args.find_current_x_delta_x):
+                self.left_line_x.append(point_x)
+                cv2.circle(self.warp_img, (point_x,self.y), radius=5, color=(255, 255, 255), thickness=-1)
+            elif point_x > self.dynamic_center_x and point_x < (self.dynamic_center_x + self.bike_args.find_current_x_delta_x):
+                self.right_line_x.append(point_x)
+                cv2.circle(self.warp_img, (point_x,self.y), radius=5, color=(255, 255, 255), thickness=-1)
+
+        left_expected = self.state == State.left or self.state == State.left_to_center or self.state == State.center or self.double_line_sign == 1
+        right_expected = self.state == State.right or self.state == State.right_to_center or self.state == State.center or self.double_line_sign == 1
+
+        if left_expected and len(self.left_line_x) != 0:
+            self.leftx_mean = int(np.mean(self.left_line_x))
+            cv2.line(self.warp_img, (self.leftx_mean, 0), (self.leftx_mean, 480), (255, 0, 0), 3)
+            self.left_detect_sign = 1
+
+        if right_expected and len(self.right_line_x) != 0:
+            self.rightx_mean = int(np.mean(self.right_line_x))
+            cv2.line(self.warp_img, (self.rightx_mean, 0), (self.rightx_mean, 480), (255, 0, 0), 3)
+            self.right_detect_sign = 1
+
+        # 中线或双线检测时，任意一侧粗定位成功都应给后级滑窗一次恢复机会。
+        if left_expected and right_expected:
+            return self.left_detect_sign == 1 or self.right_detect_sign == 1
+        if left_expected:
+            return self.left_detect_sign == 1
+        if right_expected:
+            return self.right_detect_sign == 1
+        return False
 
 
 
@@ -381,105 +360,79 @@ class Bike_class:
         #参数调整：对拟合结果进行微调（+5/-5像素）以优化控制效果
         #这个方法实现了车道线的精确定位和曲线拟合，是车道保持系统的核心算法之一。
         try:
-            if self.error_flag != 1:
-                left_lane_inds = []
-                last_good_left_inds_len = 0
-                right_lane_inds = []
-                last_good_right_inds_len = 0
-                nwindows = 8
-                #将列高分为八份，每份高度即为窗口高度
-                window_height = np.int32(self.img_size[1] / nwindows)
-                nonzero = self.edges.nonzero() #返回所有非零像素的索引，即跑道线索引
-                nonzeroy = np.array(nonzero[0])
-                nonzerox = np.array(nonzero[1])
-                for window in range(nwindows):
-                    win_y_low = self.img_size[1] - (window + 1) * window_height
-                    #计算当前窗口y的下上边界
-                    win_y_high = self.img_size[1] - window * window_height
-                    if self.state == State.left or self.state == State.center or self.state == State.left_to_center:
-                        #计算左窗口x左边界和右边界（当前左线位置-+窗口宽度）
-                        #霍夫直线检测中检测的平均x坐标平均值减去窗口宽度作为左窗口x左边界
-                        win_xleft_low = self.leftx_mean - margin
-                        #窗口右边界
-                        win_xleft_high = self.leftx_mean + margin
-                        #cv2.rectangle(self.warp_img, (int(win_xleft_low), int(win_y_low)), (int(win_xleft_high), int(win_y_high)), (0, 255, 0), 2)
-                    if self.state == State.right or self.state == State.center or self.state == State.right_to_center:
-                        win_xright_low = self.rightx_mean - margin
-                        win_xright_high = self.rightx_mean + margin
-                        #cv2.rectangle(self.warp_img, (int(win_xright_low), int(win_y_low)), (int(win_xright_high), int(win_y_high)), (0, 255, 0), 2)
-                    if self.state == State.left or self.state == State.center or self.state == State.left_to_center:
-                        #找出当前左窗口内像素索引
-                        #y坐标大于下边界小于上边界，x坐标大于左边界小于右边界，筛去太离谱的
-                        #因为nonzero返回的是元组，所以取0得到所有行的索引
-                        good_left_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
-                                        (nonzerox >= win_xleft_low) & (nonzerox < win_xleft_high)).nonzero()[0]
-                        # 将当前窗口的像素索引添加到左车道线列表
-                        left_lane_inds.append(good_left_inds)
-                        # 记录当前窗口的有效像素数量
-                        last_good_left_inds_len = len(good_left_inds)
-                    if self.state == State.right or self.state == State.center or self.state == State.right_to_center:
-                        good_right_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
-                                    (nonzerox >= win_xright_low) & (nonzerox < win_xright_high)).nonzero()[0]
-                        right_lane_inds.append(good_right_inds)
-                        last_good_right_inds_len = len(good_right_inds)
-                    # 更新左车道线位置
-                    if self.state == State.left or self.state == State.center or self.state == State.left_to_center:
-                        # 如果窗口内有足够多的像素点
-                        if last_good_left_inds_len > minpix:
-                            # 计算每个框框中像素x坐标的平均值作为新的左车道线位置
-                            self.leftx_mean = np.int32(np.mean(nonzerox[good_left_inds]))
-                    if self.state == State.right or self.state == State.center or self.state == State.right_to_center:
-                        if last_good_right_inds_len > minpix:
-                            self.rightx_mean = np.int32(np.mean(nonzerox[good_right_inds]))
-               
-                # 处理左车道线拟合
-                if self.state == State.left or self.state == State.center or self.state == State.left_to_center:
-                    # 将所有左窗口的像素索引合并
-                    #八段x坐标的各自的平均值集合
-                    left_lane_inds = np.concatenate(left_lane_inds)
-                    # 获取左车道线像素的x坐标
-                    leftx = nonzerox[left_lane_inds]
-        
-                    # 获取左车道线像素的y坐标
-                    lefty = nonzeroy[left_lane_inds]
-                if self.state == State.right or self.state == State.center or self.state == State.right_to_center:
-                    right_lane_inds = np.concatenate(right_lane_inds)
-                    rightx = nonzerox[right_lane_inds]
-                   
-                    righty = nonzeroy[right_lane_inds]
-                
-                # 根据状态进行车道线拟合
-                if self.state == State.left or self.state == State.left_to_center:
-                    # 用二次多项式拟合左车道线（y = Ax² + Bx + C）
-                    #得到车道线的二次拟合参数
+            left_expected = self.state == State.left or self.state == State.center or self.state == State.left_to_center
+            right_expected = self.state == State.right or self.state == State.center or self.state == State.right_to_center
+            left_lane_inds = []
+            right_lane_inds = []
+            nwindows = 8
+            # 将列高分为八份，每份高度即为窗口高度。
+            window_height = np.int32(self.img_size[1] / nwindows)
+            nonzero = self.edges.nonzero() #返回所有非零像素的索引，即跑道线索引
+            nonzeroy = np.array(nonzero[0])
+            nonzerox = np.array(nonzero[1])
+
+            for window in range(nwindows):
+                win_y_low = self.img_size[1] - (window + 1) * window_height
+                win_y_high = self.img_size[1] - window * window_height
+
+                if left_expected:
+                    win_xleft_low = self.leftx_mean - margin
+                    win_xleft_high = self.leftx_mean + margin
+                    good_left_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
+                                      (nonzerox >= win_xleft_low) & (nonzerox < win_xleft_high)).nonzero()[0]
+                    left_lane_inds.append(good_left_inds)
+                    if len(good_left_inds) > minpix:
+                        self.leftx_mean = np.int32(np.mean(nonzerox[good_left_inds]))
+
+                if right_expected:
+                    win_xright_low = self.rightx_mean - margin
+                    win_xright_high = self.rightx_mean + margin
+                    good_right_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
+                                       (nonzerox >= win_xright_low) & (nonzerox < win_xright_high)).nonzero()[0]
+                    right_lane_inds.append(good_right_inds)
+                    if len(good_right_inds) > minpix:
+                        self.rightx_mean = np.int32(np.mean(nonzerox[good_right_inds]))
+
+            # 左右两侧分别拟合。本帧某一侧没有足够点时保留上一帧拟合，
+            # 避免单侧阴影或遮挡把另一侧的有效结果一并丢弃。
+            if left_expected:
+                left_lane_inds = np.concatenate(left_lane_inds) if left_lane_inds else np.array([], dtype=np.int64)
+                leftx = nonzerox[left_lane_inds]
+                lefty = nonzeroy[left_lane_inds]
+                if len(leftx) >= 3:
                     self.left_fit = np.polyfit(lefty, leftx, 2)
-                    # 调整拟合结果的截距（向右偏移5像素）
                     self.left_fit[2] = self.left_fit[2] + 5
-                    # 计算在特定y坐标处的x值（self.y是检测线的高度）
-                    _x = self.left_fit[0] * self.y ** 2 + self.left_fit[1] * self.y + self.left_fit[2]
-                    # 将鸟瞰图坐标转换回原始图像坐标（source）
-                    self.left_point_source = self.point_reverse_perspective((_x,self.y))
-                elif self.state == State.right or self.state == State.right_to_center:
-                    self.right_fit = np.polyfit(righty, rightx, 2)
-                    self.right_fit[2] = self.right_fit[2] - 5
-                    _x = self.right_fit[0] * self.y ** 2 + self.right_fit[1] * self.y + self.right_fit[2]
-                    self.right_point_source = self.point_reverse_perspective((_x,self.y))
-                elif self.state == State.center:
-                    # 中心模式下同时拟合左右车道线
-                    self.left_fit = np.polyfit(lefty, leftx, 2)
-                    self.right_fit = np.polyfit(righty, rightx, 2)
-                    # 调整左车道线拟合结果的截距
-                    self.left_fit[2] = self.left_fit[2] + 5
-                    # self.right_fit[2] = self.right_fit[2] - 8
-                    # 计算左车道线在特定y坐标处的x值并转换坐标
                     _x = self.left_fit[0] * self.y ** 2 + self.left_fit[1] * self.y + self.left_fit[2]
                     self.left_point_source = self.point_reverse_perspective((_x,self.y))
+
+            if right_expected:
+                right_lane_inds = np.concatenate(right_lane_inds) if right_lane_inds else np.array([], dtype=np.int64)
+                rightx = nonzerox[right_lane_inds]
+                righty = nonzeroy[right_lane_inds]
+                if len(rightx) >= 3:
+                    self.right_fit = np.polyfit(righty, rightx, 2)
+                    if self.state == State.right or self.state == State.right_to_center:
+                        self.right_fit[2] = self.right_fit[2] - 5
                     _x = self.right_fit[0] * self.y ** 2 + self.right_fit[1] * self.y + self.right_fit[2]
                     self.right_point_source = self.point_reverse_perspective((_x,self.y))
-        except:
-            # 设置错误标志
+
+            if self.state == State.center:
+                tracing_available = self.left_fit is not None and self.right_fit is not None
+            elif left_expected:
+                tracing_available = self.left_fit is not None
+            elif right_expected:
+                tracing_available = self.right_fit is not None
+            else:
+                tracing_available = False
+
+            self.error_flag = 0 if tracing_available else 1
+            if not tracing_available:
+                print(f"滑动窗口无可用拟合结果: state={self.state}, task={self.task}")
+            return tracing_available
+        except Exception as e:
             self.error_flag = 1
-            print(f"滑动窗口拟合错误self.error_flag:{self.error_flag}")
+            print(f"img_swap_windows异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+            return False
 
 
     def img_get_error_x(self):
@@ -1143,8 +1096,9 @@ class Bike_class:
 
     def main_task(self):
         ret, self.img = cap.read() # 1. 从摄像头捕获图像帧
-        if self.img is None:
+        if not ret or self.img is None:
             print("摄像头获取图像帧失败")
+            return False
         
         # - 降低亮度(LAB空间调整)
         # - 中值滤波去噪
@@ -1160,12 +1114,20 @@ class Bike_class:
         # - 将检测点分为左右车道线
         # - 基于当前状态过滤无效点
         # - 计算左右车道线的平均位置
-        self.img_HoughLines_filter()  # 4. 过滤霍夫检测结果 
+        hough_found = self.img_HoughLines_filter()  # 4. 过滤霍夫检测结果
+        # Hough只是粗定位。只有本帧粗定位失败时才从图像底部重新捕获，
+        # 避免fallback覆盖正常Hough结果，也避免一帧失败锁死后续滑窗。
+        if not hough_found:
+            hough_found = self.img_find_current_x()
         # - 在鸟瞰图上划分多个窗口
         # - 沿车道线方向追踪像素点2
         # - 使用多项式拟合车道线曲线
         # - 将结果转换回原始图像坐标   
-        self.img_swap_windows()  # 5. 滑动窗口法精确定位车道线
+        if hough_found:
+            self.img_swap_windows()  # 5. 滑动窗口法精确定位车道线
+        else:
+            self.error_flag = 1
+            print(f"粗定位与重捕获均失败: state={self.state}, task={self.task}")
 
 
         # - 根据当前状态计算目标路径
@@ -1206,39 +1168,43 @@ class Bike_class:
         # - 控制变道速度和方向
         # - 完成变道后切换状态
         self.get_to_another_road_task() # 13. 变道任务控制
+        return self.error_flag != 1
 
     def img_find_current_x(self):
-        #动态定位当前帧中左右车道线的精确x坐标，核心流程分为：
-        #左车道线检测：在动态中心左侧区域搜索
-        #右车道线检测：在动态中心右侧区域搜索
-        bottom_part = self.edges[0:80, :]
+        # Hough失败后，从图像真正的底部区域重新捕获左右车道线。
+        if self.edges is None:
+            return False
 
-        #左车道线检测
-        bottom_windows_img = bottom_part[0:240, self.dynamic_center_x-self.bike_args.find_current_x_delta_x:self.dynamic_center_x]
-        current_delta_x = self.dynamic_center_x-self.bike_args.find_current_x_delta_x
-        #边缘密度统计
-        sums = np.sum(bottom_windows_img, axis=0)
-        # 保证sums可以被reshape
-        #数据对齐处理
-        num_zeros = (3 - len(sums) % 3) % 3
-        sums = np.resize(sums, len(sums) + num_zeros)
-        sums = sums.reshape(-1, 3)
-        sums = np.sum(sums, axis=1)
-        #位置计算
-        #找到合并后强度最大的区块索引，*3为还原到原始图像列坐标，加上搜索窗口的起始偏移量
-        self.leftx_mean = np.argmax(sums) * 3 + current_delta_x
+        bottom_part = self.edges[self.img_size[1] - 80:self.img_size[1], :]
+        image_width = self.img_size[0]
+        left_start = max(0, self.dynamic_center_x - self.bike_args.find_current_x_delta_x)
+        left_end = min(image_width, self.dynamic_center_x)
+        right_start = max(0, self.dynamic_center_x)
+        right_end = min(image_width, self.dynamic_center_x + self.bike_args.find_current_x_delta_x)
 
+        def find_line_x(search_img, current_delta_x):
+            sums = np.sum(search_img, axis=0)
+            if sums.size == 0 or not np.any(sums):
+                return None
+            num_zeros = (3 - len(sums) % 3) % 3
+            # np.resize会重复原数组并制造假边缘；这里明确补零，仅用于满足三列分组。
+            sums = np.pad(sums, (0, num_zeros), mode="constant")
+            sums = np.sum(sums.reshape(-1, 3), axis=1)
+            if not np.any(sums):
+                return None
+            return int(np.argmax(sums) * 3 + current_delta_x)
 
-        #右车道线检测
-        bottom_windows_img = bottom_part[:, self.dynamic_center_x:self.dynamic_center_x+self.bike_args.find_current_x_delta_x]
-        current_delta_x = self.dynamic_center_x
-        sums = np.sum(bottom_windows_img, axis=0)
-        # 保证sums可以被reshape
-        num_zeros = (3 - len(sums) % 3) % 3
-        sums = np.resize(sums, len(sums) + num_zeros)
-        sums = sums.reshape(-1, 3)
-        sums = np.sum(sums, axis=1)
-        self.rightx_mean = np.argmax(sums) * 3 + current_delta_x
+        leftx_mean = find_line_x(bottom_part[:, left_start:left_end], left_start)
+        rightx_mean = find_line_x(bottom_part[:, right_start:right_end], right_start)
+
+        self.left_detect_sign = 1 if leftx_mean is not None else 0
+        self.right_detect_sign = 1 if rightx_mean is not None else 0
+        if leftx_mean is not None:
+            self.leftx_mean = leftx_mean
+        if rightx_mean is not None:
+            self.rightx_mean = rightx_mean
+
+        return leftx_mean is not None or rightx_mean is not None
     #用于检测和处理路径上的障碍物（蓝色锥桶）
     def detect_block_task(self):
         if self.task == 0:
