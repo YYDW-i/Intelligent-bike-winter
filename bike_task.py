@@ -494,9 +494,7 @@ class Bike_class:
                     # self.x_mean = int((self.leftx_mean + self.rightx_mean)/2)
                 # 将目标点坐标转换回原始图像坐标系（用于可视化）
                 self.catch_point_source = self.point_reverse_perspective((self.x_mean,self.y))
-                # 计算与图像中心(320)的水平偏差（主要误差信号）
-                self.x_error = self.x_mean - 320
-                # 使用次要检测高度的误差覆盖（可能是更稳定的参考）
+                # 实际控制一直使用次要检测高度，直接计算该处误差，避免先赋值后立即覆盖。
                 self.x_error = self.x_mean1 - 320
                 if self.last_x_error != None:
                     self.x_error = int(self.last_x_error * 0.3 + self.x_error * 0.7)
@@ -526,14 +524,8 @@ class Bike_class:
             if (self.state == State.left or self.state == State.right) and self.side_rest_start_flag == 0:
                 # 帧计数器递增
                 self.skip_frame_times += 1
-                if self.task == 0:
-                    # 反向插值计算偏移量（从最大值递减）    
-                    #参数：起始值，目标偏移量，总过渡帧数，当前帧
-                    #步长=（边线到中线偏移量-10）/过渡状态帧数阈值
-                    #最后减数应是步长*过渡状态帧数计数器
-                    self.dynamic_shift_x = self.interpolate_inv(0, self.shift_to_center_x - 10, self.initial_skip_frame_times_deviate, self.skip_frame_times)
-                elif self.task == 3:
-                    self.dynamic_shift_x = self.interpolate_inv(0, int(self.shift_to_center_x/1.4), self.initial_skip_frame_times_deviate, self.skip_frame_times)
+                # 外层已限定task == 0，按当前避障流程反向插值计算偏移量。
+                self.dynamic_shift_x = self.interpolate_inv(0, self.shift_to_center_x - 10, self.initial_skip_frame_times_deviate, self.skip_frame_times)
                 # 过渡完成条件判断（右线需要多1帧，左线少4帧）
                 if (self.skip_frame_times > (self.initial_skip_frame_times_deviate -5) and self.state == State.right) or (self.skip_frame_times > (self.initial_skip_frame_times_deviate - 4) and self.state == State.left):
                     # 重置偏移量
@@ -676,12 +668,9 @@ class Bike_class:
                             kmeans_rightx_mean = int(np.mean(rightx_mean_data[labels == 0]))
                         else:
                             kmeans_rightx_mean = int(np.mean(rightx_mean_data[labels == 1]))
-                        #只要是偏离了
-                        if abs(self.dynamic_center_x - kmeans_rightx_mean) < int(self.to_center_x) or abs(self.dynamic_center_x - kmeans_rightx_mean) > int(self.to_center_x):
-                            # self.dynamic_center_x = kmeans_rightx_mean - int(self.to_center_x/2)
-                            # 动态中心线计算（经验公式）
-                            #动态中线x坐标=右x-一半中线距离+13
-                            self.dynamic_center_x = kmeans_rightx_mean - self.to_center_x + 13
+                        # 原“< 或 >”条件除恰好相等外恒真，直接表达其实际更新行为。
+                        #动态中线x坐标=右x-一半中线距离+13
+                        self.dynamic_center_x = kmeans_rightx_mean - self.to_center_x + 13
                     # 清空缓冲区
                     self.rightx_mean_list.clear()
                     
@@ -699,9 +688,8 @@ class Bike_class:
                             kmeans_leftx_mean = int(np.mean(leftx_mean_data[labels == 0]))
                         else:
                             kmeans_leftx_mean = int(np.mean(leftx_mean_data[labels == 1]))
-                        if abs(self.dynamic_center_x - kmeans_leftx_mean) < int(self.to_center_x) or abs(self.dynamic_center_x - kmeans_leftx_mean) > int(self.to_center_x):
-                            # self.dynamic_center_x = kmeans_leftx_mean + int(self.to_center_x/2)
-                            self.dynamic_center_x = kmeans_leftx_mean + self.to_center_x - 13
+                        # 与右侧分支一致，去掉除相等外恒真的条件。
+                        self.dynamic_center_x = kmeans_leftx_mean + self.to_center_x - 13
                     self.leftx_mean_list.clear()  
             else:
                 # 默认图像中心
