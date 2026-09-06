@@ -104,7 +104,8 @@ class Bike_class:
         self.bottom_y = 440 #底部y坐标
 
         # 避障
-        self.task = 1#避障任务类型
+        # 当前赛制正式流程从循迹/单锥桶避障阶段开始；红绿灯闭环尚待实车协议与标定补齐。
+        self.task = 0
         self.skip_block_nums = 0 #已经避开的障碍物数量
         self.last_block_state = State.center # 上一次障碍物的方向
         self.catch_block_times = 0 # 追踪同一障碍物相同方向的次数
@@ -142,6 +143,7 @@ class Bike_class:
         # 周期控制
         self.block_detect_times = 0
         self.stop_line_times = 0
+        self.wait_speed_bump_clear_flag = 0
         self.side_rest_start_flag = 0
         self.side_rest_time = 0
 
@@ -582,15 +584,13 @@ class Bike_class:
                     self.followlanes_only = 1
                     print("back_to_center")
                     self.dynamic_shift_x = 0 # 一定要将这个变量清零
-                    # 绕过3个障碍物后不检测障碍物 只检测停车黄线
                     #已经避开的障碍物的数量+1
                     self.skip_block_nums += 1
                     
-                    if self.skip_block_nums == self.block_nums and self.task == 0:
-                        self.ser.write(self.bike_args.speedup_data) # 发送加速指令
-                        self.ser.flushOutput()
-                        print("加速！！！")
-                        self.task = 1 # 进入下一阶段任务
+                    # 当前规则只有1个锥桶。保留历史block_nums原值，但不再让三锥桶逻辑
+                    # 阻塞正式流程；加速必须等检测到其后的减速带再触发。
+                    if self.skip_block_nums == 1 and self.task == 0:
+                        self.task = 5 # 进入减速带检测阶段
                         print(f"self.task:{self.task}")
                     self.skip_frame_times = 0 # 重置帧计数器
 
@@ -1174,21 +1174,10 @@ class Bike_class:
         # - 动态调整偏移量
         # - 状态切换控制
         self.img_transition_line_task() # 10. 车道线过渡处理
-        # - 检测车道箭头标志
-        # - 决定变道方向(左/右)
-        # - 执行变道动作
-        self.change_road_detect_task() # 11. 变道检测与执行
-
-        #self.arrow_detect_task()
-        
-        # - 检测斑马线区域
-        # - 分析白色条纹特征
-        # - 触发相应控制指令
-        self.crosswalk_detect_task()  # 12. 人行横道检测
-        # - 管理变道全过程
-        # - 控制变道速度和方向
-        # - 完成变道后切换状态
-        self.get_to_another_road_task() # 13. 变道任务控制
+        # 当前规则没有斑马线、箭头识别与跨车道变道，这些历史函数保留但不进入正式主流程。
+        speed_bump_detected = self.speed_bump_detect_task() # 11. 减速带后触发冲刺
+        if not speed_bump_detected:
+            self.stop_line_detect_task() # 12. 终点黄色停车线
         return self.error_flag != 1
 
     def img_find_current_x(self):
@@ -1358,34 +1347,65 @@ class Bike_class:
             return 0
 
 
-    #该方法用于检测黄色停止线（如交通标志线），并在检测到停止线时发送停车指令。
-    #仅在任务状态为 5 时执行检测
-    #设置检测区域，基于左右基准点扩展
-    #使用 HSV 颜色空间 + 霍夫变换 检测黄色直线
-    #检测到有效停止线后，通过串口发送停车指令(这个不会没用吧？？？)
+    def img_yellow_line_detect(self):
+        # 减速带与终点线按规则先后出现，因此复用原停车线检测参数识别黄色横向目标，
+        # 不新增未经实车标定的颜色、ROI或Hough阈值。
+        if (self.img is None or self.state != State.center or self.error_flag == 1 or
+                self.left_point_source is None or self.right_point_source is None):
+            return False
+
+        try:
+            stop_line_detect_leftx = max(0, self.left_point_source[0] - 20)
+            stop_line_detect_rightx = min(self.img.shape[1], self.right_point_source[0] + 20)
+            if stop_line_detect_rightx <= stop_line_detect_leftx:
+                return False
+            stop_line_detect_image = self.img[
+                self.bike_args.stop_line1_detect_y:self.img.shape[0],
+                stop_line_detect_leftx:stop_line_detect_rightx,
+            ]
+            if stop_line_detect_image.size == 0:
+                return False
+            stop_line_hsv_img = cv2.cvtColor(stop_line_detect_image, cv2.COLOR_BGR2HSV)
+            yellow_mask = cv2.inRange(stop_line_hsv_img, self.bike_args.yellow_low,self.bike_args.yellow_upper)
+            yellow_lines = cv2.HoughLinesP(yellow_mask,1,np.pi / 180,140,115,10)
+            return yellow_lines is not None and len(yellow_lines) >= 1
+        except Exception as e:
+            print(f"img_yellow_line_detect异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+            return False
+
+    def speed_bump_detect_task(self):
+        if self.task == 5 and self.img_yellow_line_detect():
+            self.ser.write(self.bike_args.speedup_data)
+            self.ser.flushOutput()
+            print("检测到减速带，开始冲刺")
+            self.task = 6 # 减速带已通过，开始等待终点停车线
+            self.wait_speed_bump_clear_flag = 1
+            print(f"self.task:{self.task}")
+            return True
+        return False
+
+    # 当前规则中终点线是减速带之后遇到的下一处黄色横向目标。
     def stop_line_detect_task(self):
-        if self.task == 5:
-            self.stop_line_times += 1
-            if self.stop_line_times >= 1:
-                self.stop_skip_times = self.stop_skip_times - 1
-                if self.stop_skip_times < 0:
-                    self.stop_skip_times = -1
-                    if self.state == State.center and self.error_flag != 1:
-                        #left_point_source[0]：左侧基准点的 x 坐标。
-                        #right_point_source[0]：右侧基准点的 x 坐标。
-                        stop_line_detect_leftx = self.left_point_source[0] - 20
-                        stop_line_detect_rightx = self.right_point_source[0] + 20
-                        if stop_line_detect_rightx > stop_line_detect_leftx:
-                            stop_line_detect_image = self.img[self.bike_args.stop_line1_detect_y:480,stop_line_detect_leftx:stop_line_detect_rightx]
-                            stop_line_hsv_img = cv2.cvtColor(stop_line_detect_image, cv2.COLOR_BGR2HSV)
-                            yellow_mask = cv2.inRange(stop_line_hsv_img, self.bike_args.yellow_low,self.bike_args.yellow_upper)
-        
-                            yellow_lines = cv2.HoughLinesP(yellow_mask,1,np.pi / 180,140,115,10)
-                            #如果检测到至少一条黄色直线，则认为发现停止线。
-                            if yellow_lines is not None and len(yellow_lines) >= 1:
-                                print("开始停车")
-                                self.ser.write(self.bike_args.stop_line)
-                    self.stop_line_times = 0
+        if self.task != 6:
+            return False
+
+        # 必须先观察到减速带离开检测ROI，再允许同一套黄色目标检测器识别终点线。
+        if self.wait_speed_bump_clear_flag == 1:
+            if not self.img_yellow_line_detect():
+                self.wait_speed_bump_clear_flag = 0
+            return False
+
+        self.stop_line_times += 1
+        if self.stop_line_times >= 1:
+            self.stop_line_times = 0
+            if self.img_yellow_line_detect():
+                print("检测到终点停车线，开始停车")
+                self.ser.write(self.bike_args.stop_line)
+                self.ser.flushOutput()
+                self.task = 7 # 停车指令已发送，防止每帧重复发送
+                print(f"self.task:{self.task}")
+                return True
+        return False
     
 
 if __name__ == "__main__":
