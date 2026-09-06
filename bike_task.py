@@ -174,6 +174,9 @@ class Bike_class:
         self.x_mean1 = None
         self.x_error = None
         self.last_x_error = None
+        # 这两个变量会在首次成功循迹/停车线检测前被读取，使用中性初值避免未初始化异常。
+        self.x_error1 = 0
+        self.stop_skip_times = 0
 
         self.error_flag = 0
 
@@ -192,8 +195,10 @@ class Bike_class:
         self.img_left = cv2.imread("left.png")
         self.img_right = cv2.imread("right.png")
 
-        self.img_left_small = cv2.resize(self.img_left, (60, 120))
-        self.img_right_small = cv2.resize(self.img_right, (60, 120))
+        self.img_left_small = cv2.resize(self.img_left, (60, 120)) if self.img_left is not None else None
+        self.img_right_small = cv2.resize(self.img_right, (60, 120)) if self.img_right is not None else None
+        if self.img_left_small is None or self.img_right_small is None:
+            print("箭头模板图片缺失，历史箭头识别函数将保持停用")
         
     
     def get_warp_M(self):
@@ -491,9 +496,9 @@ class Bike_class:
                 if self.record_flag:
                     #存储记录的误差
                     self.error_x_save_list.append(self.x_error)              
-            except:
+            except Exception as e:
                 self.error_flag = 1
-                print("计算横向误差错误！")
+                print(f"img_get_error_x异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
 
 
     def img_transition_line_task(self):
@@ -694,8 +699,8 @@ class Bike_class:
                 # 默认图像中心
                 self.dynamic_center_x = 320
 
-        except:
-            print("动态车道中心线计算异常")
+        except Exception as e:
+            print(f"img_dynamic_center_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
 
 
     def serial_send_x(self):
@@ -768,7 +773,13 @@ class Bike_class:
         #结果分析：确定箭头方向及置信度
         #当处于变道模式下，车辆居中时，未开始变道时
         if self.task == 2 and self.state == State.center and self.change_index == 0:
+            if self.img_left_small is None or self.img_right_small is None:
+                return
             arrow_detect_img = self.warp_img[self.arrow_detect_upy:self.arrow_detect_downy,int(self.leftx_mean + self.arrow_detect_deltax):int(self.rightx_mean - self.arrow_detect_deltax)]
+            if (arrow_detect_img.size == 0 or
+                    arrow_detect_img.shape[0] < self.img_left_small.shape[0] or
+                    arrow_detect_img.shape[1] < self.img_left_small.shape[1]):
+                return
             #左箭头模板匹配
             #参数：待检测区域，左箭头模版，相似度度量方法
             #此处为归一化平方差匹配法，更适合处理光照变化（相比相关系数法）
@@ -798,8 +809,14 @@ class Bike_class:
 
         #状态转换：管理变道全过程的状态机
         if self.task == 2 and self.state == State.center and self.change_index == 0:
+            if self.img_left_small is None or self.img_right_small is None:
+                return
             #箭头检测区域参数
             arrow_detect_img = self.warp_img[self.arrow_detect_upy:self.arrow_detect_downy,int(self.leftx_mean + self.arrow_detect_deltax):int(self.rightx_mean - self.arrow_detect_deltax)]
+            if (arrow_detect_img.size == 0 or
+                    arrow_detect_img.shape[0] < self.img_left_small.shape[0] or
+                    arrow_detect_img.shape[1] < self.img_left_small.shape[1]):
+                return
             
             results_left = cv2.matchTemplate(arrow_detect_img, self.img_left_small, cv2.TM_SQDIFF_NORMED)
             #查找最大最小匹配值及其位置
@@ -1016,7 +1033,11 @@ class Bike_class:
             try:
                 detect_left = self.leftx_mean + self.crossroad_detect_deltax + 5
                 detect_right = self.rightx_mean - self.crossroad_detect_deltax + 5
+                if detect_right <= detect_left:
+                    return
                 crosswalk_detect_img = self.warp_img[self.crossroad_detect_upy:self.crossroad_detect_downy, detect_left:detect_right]
+                if crosswalk_detect_img.size == 0:
+                    return
                 
                 # crosswalk_hsv = cv2.cvtColor(crosswalk_detect_img, cv2.COLOR_BGR2HSV)
                 # crosswalk_mask = cv2.inRange(crosswalk_hsv, self.bike_args.red_low1, self.bike_args.red_up1)
@@ -1090,8 +1111,8 @@ class Bike_class:
                     self.last_crossroad_sign = road_sign
                     self.catch_crossroad_time = 0
 
-            except:
-                print("cross_bad")
+            except Exception as e:
+                print(f"crosswalk_detect_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
     
 
     def main_task(self):
@@ -1212,6 +1233,8 @@ class Bike_class:
             if self.block_detect_times >= 1:
                 
                 if self.state == State.center and self.error_flag != 1:
+                    if self.left_point_source is None or self.right_point_source is None:
+                        return
                     #元组的第一个元素为x坐标
                     block_detect_leftx = self.left_point_source[0] + 14
                     block_detect_rightx = self.right_point_source[0] - 100
@@ -1234,8 +1257,8 @@ class Bike_class:
                             # cv2.imshow('blue_mask',blue_mask)
                             # self.show_image(blue_mask,1)
                             block_nonzero = blue_mask.nonzero()
-                            if block_nonzero is not None:
-                                block_nonzerox = np.array(block_nonzero[1])
+                            block_nonzerox = np.array(block_nonzero[1])
+                            if block_nonzerox.size != 0:
                                 block_meanx = np.int32(np.mean(block_nonzerox))
                                 #只提取外侧轮廓
                                 contours, hierarchy = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1305,8 +1328,8 @@ class Bike_class:
                                         #同一方向连续检测次数置零
                                         self.catch_block_times = 0
                                         self.last_block_state = block_state
-                    except:
-                        print("避障检测失败！")
+                    except Exception as e:
+                        print(f"detect_block_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
 
     #这是一个实例方法，用于检查串口数据并确定是否需要返回中心位置
     #主要用于任务状态监控和转换
@@ -1319,6 +1342,9 @@ class Bike_class:
             #data1, data2 (各1字节): 数据字段，可能包含附加信息或参数
             #checksum (1字节): 校验和用于验证数据完整性
             whether_done_data = self.ser.read(5)
+            if len(whether_done_data) != 5:
+                print(f"get_back_center_flag串口短读: expected=5, actual={len(whether_done_data)}")
+                return 0
             #使用struct.unpack将字节数据解析为整数元组
             whether_done_data = struct.unpack(">5B", whether_done_data)
             self.ser.flushInput()
@@ -1362,6 +1388,7 @@ class Bike_class:
                     self.stop_line_times = 0
     
 
-bike = Bike_class()
-while True:
-    bike.main_task()
+if __name__ == "__main__":
+    bike = Bike_class()
+    while True:
+        bike.main_task()
