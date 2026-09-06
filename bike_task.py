@@ -7,6 +7,8 @@ import math
 import serial
 import struct
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 cap = cv2.VideoCapture(0)
 
@@ -192,6 +194,12 @@ class Bike_class:
         self.wait_back_center_flag_debug = 0
         self.record_flag = 0
         self.error_x_save_list = []
+
+        # 远程调试默认完全关闭，只有显式调用start_debug_stream后才创建HTTP服务。
+        self.debug_stream_server = None
+        self.debug_stream_thread = None
+        self.debug_stream_frame = None
+        self.debug_stream_lock = threading.Lock()
 
 
         self.img_left = cv2.imread("left.png")
@@ -1371,7 +1379,137 @@ class Bike_class:
             return yellow_lines is not None and len(yellow_lines) >= 1
         except Exception as e:
             print(f"img_yellow_line_detect异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+        return False
+
+    def build_debug_frame(self):
+        # 所有绘图都在副本上进行，不能污染正式视觉链路使用的原图、warp和edges。
+        image_width, image_height = self.img_size
+
+        def prepare_frame(frame):
+            if frame is None:
+                return np.zeros((image_height, image_width, 3), dtype=np.uint8)
+            frame_copy = frame.copy()
+            if len(frame_copy.shape) == 2:
+                frame_copy = cv2.cvtColor(frame_copy, cv2.COLOR_GRAY2BGR)
+            return cv2.resize(frame_copy, (image_width, image_height))
+
+        img_debug = prepare_frame(self.img)
+        warp_debug = prepare_frame(self.warp_img)
+        edges_debug = prepare_frame(self.edges)
+
+        ploty = np.arange(image_height)
+        for lane_fit, color in ((self.left_fit, (255, 0, 0)), (self.right_fit, (0, 255, 255))):
+            if lane_fit is None:
+                continue
+            fitx = lane_fit[0] * ploty ** 2 + lane_fit[1] * ploty + lane_fit[2]
+            valid = (fitx >= 0) & (fitx < image_width)
+            lane_points = np.column_stack((fitx[valid], ploty[valid])).astype(np.int32)
+            if len(lane_points) >= 2:
+                cv2.polylines(warp_debug, [lane_points.reshape(-1, 1, 2)], False, color, 2)
+
+        for frame, label in ((img_debug, "self.img"), (warp_debug, "self.warp_img"), (edges_debug, "self.edges")):
+            cv2.putText(frame, label, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+        debug_frame = np.hstack((img_debug, warp_debug, edges_debug))
+        state_name = self.state.name if isinstance(self.state, State) else str(self.state)
+        status_text = (
+            f"state={state_name} task={self.task} error_flag={self.error_flag} "
+            f"x_error={self.x_error} leftx_mean={self.leftx_mean} rightx_mean={self.rightx_mean}"
+        )
+        cv2.putText(debug_frame, status_text, (10, image_height - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+        return debug_frame
+
+    def update_debug_stream(self):
+        if self.debug_stream_server is None:
             return False
+        debug_frame = self.build_debug_frame()
+        encode_ok, encoded_frame = cv2.imencode(".jpg", debug_frame)
+        if not encode_ok:
+            return False
+        with self.debug_stream_lock:
+            self.debug_stream_frame = encoded_frame.tobytes()
+        return True
+
+    def start_debug_stream(self, port=8000):
+        if self.debug_stream_server is not None:
+            return False
+
+        bike = self
+
+        class DebugStreamHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/":
+                    page = b'<html><body><h1>Bike visual debug</h1><img src="/stream.mjpg"></body></html>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+
+                if self.path != "/stream.mjpg":
+                    self.send_error(404)
+                    return
+
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                try:
+                    while bike.debug_stream_server is not None:
+                        with bike.debug_stream_lock:
+                            frame = bike.debug_stream_frame
+                        if frame is None:
+                            time.sleep(0.05)
+                            continue
+                        self.wfile.write(b"--frame\r\n")
+                        self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                        self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
+                        self.wfile.write(frame)
+                        self.wfile.write(b"\r\n")
+                        time.sleep(0.03)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                return
+
+        try:
+            self.debug_stream_server = ThreadingHTTPServer(("127.0.0.1", port), DebugStreamHandler)
+            self.debug_stream_server.daemon_threads = True
+            self.debug_stream_thread = threading.Thread(
+                target=self.debug_stream_server.serve_forever,
+                name="bike-debug-stream",
+                daemon=True,
+            )
+            self.debug_stream_thread.start()
+            print(f"远程视觉调试已启动: http://127.0.0.1:{port}")
+            return True
+        except Exception as e:
+            self.debug_stream_server = None
+            self.debug_stream_thread = None
+            print(f"start_debug_stream异常: {e}")
+            return False
+
+    def stop_debug_stream(self):
+        if self.debug_stream_server is None:
+            return False
+        server = self.debug_stream_server
+        thread = self.debug_stream_thread
+        self.debug_stream_server = None
+        self.debug_stream_thread = None
+        server.shutdown()
+        server.server_close()
+        if thread is not None:
+            thread.join(timeout=1)
+        with self.debug_stream_lock:
+            self.debug_stream_frame = None
+        print("远程视觉调试已关闭")
+        return True
+
+    def save_debug_frame(self, file_path):
+        debug_frame = self.build_debug_frame()
+        return cv2.imwrite(file_path, debug_frame)
 
     def speed_bump_detect_task(self):
         if self.task == 5 and self.img_yellow_line_detect():
