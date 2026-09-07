@@ -19,6 +19,16 @@ class State(Enum):
     left_to_center = 4 # 左线到中线的过渡段
     right_to_center = 5 # 右线到中线的过渡段
 
+
+# 比赛任务按赛道出现顺序编号。静态平衡属于发车前准备，不进入视觉主循环。
+TASK_FOLLOW_LINE = 0
+TASK_TRAFFIC_LIGHT = 1
+TASK_OBSTACLE = 2
+TASK_SPEED_BUMP = 3
+TASK_SPRINT = 4
+TASK_STOP_LINE = 5
+TASK_FINISHED = 6
+
 class Bike_args:
     def __init__(self):
         # 图像阈值参数
@@ -66,6 +76,10 @@ class Bike_args:
 
         self.speedup_data = struct.pack("!BB", 0xA5, 0x04) #加速指令数据包
 
+        # 减速带复用已经与下位机对接过的减速指令；等待时间可在实车测试时调整。
+        self.speed_bump_slowdown_data = self.block_avoid_data
+        self.speed_bump_slowdown_seconds = 10.0
+
         self.change_road_difx = 20
 
 
@@ -105,9 +119,8 @@ class Bike_class:
         self.bottom_dis = 0 #底部横向距离
         self.bottom_y = 440 #底部y坐标
 
-        # 避障
-        # 当前赛制正式流程从循迹/单锥桶避障阶段开始；红绿灯闭环尚待实车协议与标定补齐。
-        self.task = 0
+        # 比赛从正常巡线开始，后续阶段由检测结果依次推进。
+        self.task = TASK_FOLLOW_LINE
         self.skip_block_nums = 0 #已经避开的障碍物数量
         self.last_block_state = State.center # 上一次障碍物的方向
         self.catch_block_times = 0 # 追踪同一障碍物相同方向的次数
@@ -146,6 +159,7 @@ class Bike_class:
         self.block_detect_times = 0
         self.stop_line_times = 0
         self.wait_speed_bump_clear_flag = 0
+        self.speed_bump_slowdown_start_time = None
         self.side_rest_start_flag = 0
         self.side_rest_time = 0
 
@@ -517,14 +531,14 @@ class Bike_class:
         #休息阶段：短暂停顿确保系统稳定
 
         #过渡到中线：平滑完成从边线到中线的切换
-        # 只在主任务模式下执行
-        if self.task == 0:
+        # 只在锥桶避障阶段执行。
+        if self.task == TASK_OBSTACLE:
             #边线行驶阶段处理
             #边线行驶后休息阶段标志：未休息0 进入休息1
             if (self.state == State.left or self.state == State.right) and self.side_rest_start_flag == 0:
                 # 帧计数器递增
                 self.skip_frame_times += 1
-                # 外层已限定task == 0，按当前避障流程反向插值计算偏移量。
+                # 外层已限定为锥桶避障阶段，按当前避障流程反向插值计算偏移量。
                 self.dynamic_shift_x = self.interpolate_inv(0, self.shift_to_center_x - 10, self.initial_skip_frame_times_deviate, self.skip_frame_times)
                 # 过渡完成条件判断（右线需要多1帧，左线少4帧）
                 if (self.skip_frame_times > (self.initial_skip_frame_times_deviate -5) and self.state == State.right) or (self.skip_frame_times > (self.initial_skip_frame_times_deviate - 4) and self.state == State.left):
@@ -589,8 +603,8 @@ class Bike_class:
                     
                     # 当前规则只有1个锥桶。保留历史block_nums原值，但不再让三锥桶逻辑
                     # 阻塞正式流程；加速必须等检测到其后的减速带再触发。
-                    if self.skip_block_nums == 1 and self.task == 0:
-                        self.task = 5 # 进入减速带检测阶段
+                    if self.skip_block_nums == 1 and self.task == TASK_OBSTACLE:
+                        self.task = TASK_SPEED_BUMP
                         print(f"self.task:{self.task}")
                     self.skip_frame_times = 0 # 重置帧计数器
 
@@ -709,7 +723,7 @@ class Bike_class:
         #协议封装：按照特定格式打包数据
 
         #实时发送：通过串口下发执行指令
-        if self.error_flag != 1:
+        if self.error_flag != 1 and self.task not in (TASK_TRAFFIC_LIGHT, TASK_FINISHED):
             # 误差反相+基础增益，摄像头坐标系与车辆运动坐标系相反（左负右正 → 左正右负）
             self.x_error1 = self.x_error * (-1.3)
             self.x_error1 = int(self.x_error1)
@@ -721,17 +735,11 @@ class Bike_class:
                 self.x_error1 *= 1.4  # 较高增益提升响应
                 self.x_error1 = int(self.x_error1)
 
-            if self.task == 2 or self.task == 3: # 变道任务阶段
-                self.x_error1 = int(self.x_error1 * 1.3)
-
             if self.x_error1 < 0: # 左偏修正
                 self.x_error1 = int(self.x_error1 * 1.15)
             elif self.x_error1 > 0: # 右偏修正
                 #车辆左右转向机构可能存在不对称特性（如舵机安装角度、轮胎磨损等）
                 self.x_error1 = int(self.x_error1 * 1.3) 
-
-            if self.task == 3 or self.task == 4: # 变道中后期
-                self.x_error1 = int(self.x_error1 / 1.6) # 大幅降低增益
 
             if self.x_error1 <= -60: # 右转最大限幅
                 self.x_error1 = -60
@@ -1171,9 +1179,9 @@ class Bike_class:
         # - 状态切换控制
         self.img_transition_line_task() # 10. 车道线过渡处理
         # 当前规则没有斑马线、箭头识别与跨车道变道，这些历史函数保留但不进入正式主流程。
-        speed_bump_detected = self.speed_bump_detect_task() # 11. 减速带后触发冲刺
-        if not speed_bump_detected:
-            self.stop_line_detect_task() # 12. 终点黄色停车线
+        self.speed_bump_detect_task() # 11. 减速带检测后发送减速指令
+        self.speed_bump_recovery_task() # 12. 非阻塞计时，到时发送加速指令
+        self.stop_line_detect_task() # 13. 终点黄色停车线
         return self.error_flag != 1
 
     def img_find_current_x(self):
@@ -1213,7 +1221,7 @@ class Bike_class:
         return leftx_mean is not None or rightx_mean is not None
     #用于检测和处理路径上的障碍物（蓝色锥桶）
     def detect_block_task(self):
-        if self.task == 0:
+        if self.task == TASK_OBSTACLE:
             self.block_detect_times += 1
             if self.block_detect_times >= 1:
                 
@@ -1500,19 +1508,44 @@ class Bike_class:
         return cv2.imwrite(file_path, debug_frame)
 
     def speed_bump_detect_task(self):
-        if self.task == 5 and self.img_yellow_line_detect():
-            self.ser.write(self.bike_args.speedup_data)
+        if self.task == TASK_SPEED_BUMP and self.img_yellow_line_detect():
+            self.ser.write(self.bike_args.speed_bump_slowdown_data)
             self.ser.flushOutput()
-            print("检测到减速带，开始冲刺")
-            self.task = 6 # 减速带已通过，开始等待终点停车线
+            print("检测到减速带，发送减速指令")
+            self.speed_bump_slowdown_start_time = time.monotonic()
+            self.task = TASK_SPRINT
             self.wait_speed_bump_clear_flag = 1
             print(f"self.task:{self.task}")
             return True
         return False
 
+    def speed_bump_recovery_task(self):
+        if self.task != TASK_SPRINT:
+            return False
+
+        # 黄色目标离开ROI后清除标志，避免随后把同一个减速带当作终点线。
+        if self.wait_speed_bump_clear_flag == 1 and not self.img_yellow_line_detect():
+            self.wait_speed_bump_clear_flag = 0
+
+        if self.speed_bump_slowdown_start_time is None:
+            self.speed_bump_slowdown_start_time = time.monotonic()
+            return False
+
+        elapsed = time.monotonic() - self.speed_bump_slowdown_start_time
+        if elapsed < self.bike_args.speed_bump_slowdown_seconds:
+            return False
+
+        self.ser.write(self.bike_args.speedup_data)
+        self.ser.flushOutput()
+        print(f"减速等待{self.bike_args.speed_bump_slowdown_seconds:g}秒结束，发送加速指令")
+        self.speed_bump_slowdown_start_time = None
+        self.task = TASK_STOP_LINE
+        print(f"self.task:{self.task}")
+        return True
+
     # 当前规则中终点线是减速带之后遇到的下一处黄色横向目标。
     def stop_line_detect_task(self):
-        if self.task != 6:
+        if self.task != TASK_STOP_LINE:
             return False
 
         # 必须先观察到减速带离开检测ROI，再允许同一套黄色目标检测器识别终点线。
@@ -1528,7 +1561,7 @@ class Bike_class:
                 print("检测到终点停车线，开始停车")
                 self.ser.write(self.bike_args.stop_line)
                 self.ser.flushOutput()
-                self.task = 7 # 停车指令已发送，防止每帧重复发送
+                self.task = TASK_FINISHED # 停车指令已发送，防止每帧重复发送
                 print(f"self.task:{self.task}")
                 return True
         return False

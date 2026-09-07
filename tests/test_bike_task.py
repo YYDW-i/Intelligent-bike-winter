@@ -5,6 +5,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -146,29 +147,57 @@ class BikeTaskTests(unittest.TestCase):
         self.assertFalse(bike.img_swap_windows())
         self.assertEqual(bike.error_flag, 1)
 
-    def test_speed_bump_must_clear_before_stop_line_can_trigger(self):
+    def test_task_numbers_follow_competition_order(self):
+        self.assertEqual(
+            (
+                bike_task.TASK_FOLLOW_LINE,
+                bike_task.TASK_TRAFFIC_LIGHT,
+                bike_task.TASK_OBSTACLE,
+                bike_task.TASK_SPEED_BUMP,
+                bike_task.TASK_SPRINT,
+                bike_task.TASK_STOP_LINE,
+                bike_task.TASK_FINISHED,
+            ),
+            tuple(range(7)),
+        )
+
+    def test_speed_bump_slows_then_accelerates_after_ten_seconds(self):
         bike = self.make_bike()
-        bike.task = 5
+        bike.task = bike_task.TASK_SPEED_BUMP
         bike.ser = _SerialRecorder()
-        bike.bike_args = SimpleNamespace(speedup_data=b"speed", stop_line=b"stop")
+        bike.bike_args = SimpleNamespace(
+            speed_bump_slowdown_data=b"slow",
+            speed_bump_slowdown_seconds=10.0,
+            speedup_data=b"speed",
+            stop_line=b"stop",
+        )
         bike.wait_speed_bump_clear_flag = 0
+        bike.speed_bump_slowdown_start_time = None
         bike.stop_line_times = 0
         bike.img_yellow_line_detect = lambda: True
 
-        self.assertTrue(bike.speed_bump_detect_task())
-        self.assertEqual(bike.task, 6)
-        self.assertEqual(bike.ser.writes, [b"speed"])
+        with patch.object(bike_task.time, "monotonic", return_value=100.0):
+            self.assertTrue(bike.speed_bump_detect_task())
+        self.assertEqual(bike.task, bike_task.TASK_SPRINT)
+        self.assertEqual(bike.ser.writes, [b"slow"])
         self.assertFalse(bike.stop_line_detect_task())
-        self.assertEqual(bike.ser.writes, [b"speed"])
+        self.assertEqual(bike.ser.writes, [b"slow"])
 
         bike.img_yellow_line_detect = lambda: False
-        self.assertFalse(bike.stop_line_detect_task())
+        with patch.object(bike_task.time, "monotonic", return_value=109.9):
+            self.assertFalse(bike.speed_bump_recovery_task())
         self.assertEqual(bike.wait_speed_bump_clear_flag, 0)
+        self.assertEqual(bike.ser.writes, [b"slow"])
+
+        with patch.object(bike_task.time, "monotonic", return_value=110.0):
+            self.assertTrue(bike.speed_bump_recovery_task())
+        self.assertEqual(bike.task, bike_task.TASK_STOP_LINE)
+        self.assertEqual(bike.ser.writes, [b"slow", b"speed"])
 
         bike.img_yellow_line_detect = lambda: True
         self.assertTrue(bike.stop_line_detect_task())
-        self.assertEqual(bike.task, 7)
-        self.assertEqual(bike.ser.writes, [b"speed", b"stop"])
+        self.assertEqual(bike.task, bike_task.TASK_FINISHED)
+        self.assertEqual(bike.ser.writes, [b"slow", b"speed", b"stop"])
 
     def test_debug_stream_binds_only_to_loopback(self):
         bike = self.make_bike()
