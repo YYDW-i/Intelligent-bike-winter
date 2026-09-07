@@ -199,8 +199,16 @@ class Bike_class:
         self.stop_skip_times = 0
         self.img_left = cv2.imread("left.png")
         self.img_right = cv2.imread("right.png")
-        self.img_left_small = cv2.resize(self.img_left, (60, 120)) if self.img_left is not None else None
-        self.img_right_small = cv2.resize(self.img_right, (60, 120)) if self.img_right is not None else None
+        self.img_left_small = (
+            cv2.resize(self.img_left, (60, 120))
+            if self.img_left is not None
+            else None
+        )
+        self.img_right_small = (
+            cv2.resize(self.img_right, (60, 120))
+            if self.img_right is not None
+            else None
+        )
         if self.img_left_small is None or self.img_right_small is None:
             print("箭头模板图片缺失，历史箭头识别函数将保持停用")
 
@@ -212,12 +220,14 @@ class Bike_class:
         imgdy = 250
         list_pst = [[172, 330], [461, 330], [75, 475], [546, 475]]
         pts1 = np.float32(list_pst)
-        pts2 = np.float32([
-            [imgdx, imgdy],
-            [imgdx + objdx, imgdy],
-            [imgdx, imgdy + objdy],
-            [imgdx + objdx, imgdy + objdy],
-        ])
+        pts2 = np.float32(
+            [
+                [imgdx, imgdy],
+                [imgdx + objdx, imgdy],
+                [imgdx, imgdy + objdy],
+                [imgdx + objdx, imgdy + objdy],
+            ]
+        )
         self.M = cv2.getPerspectiveTransform(pts1, pts2)
         self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
         self.M_inverse_list = self.M_inverse.flatten()
@@ -226,8 +236,16 @@ class Bike_class:
         """把鸟瞰图中的(x, y)坐标还原到相机原图。"""
         x, y = point
         denom = self.M_inverse_list[6] * x + self.M_inverse_list[7] * y + 1
-        x_transformed = (self.M_inverse_list[0] * x + self.M_inverse_list[1] * y + self.M_inverse_list[2]) / denom
-        y_transformed = (self.M_inverse_list[3] * x + self.M_inverse_list[4] * y + self.M_inverse_list[5]) / denom
+        x_transformed = (
+            self.M_inverse_list[0] * x
+            + self.M_inverse_list[1] * y
+            + self.M_inverse_list[2]
+        ) / denom
+        y_transformed = (
+            self.M_inverse_list[3] * x
+            + self.M_inverse_list[4] * y
+            + self.M_inverse_list[5]
+        ) / denom
         return int(x_transformed), int(y_transformed)
 
     def interpolate_value(self, start_value, end_value, initial_times, current_times):
@@ -302,32 +320,58 @@ class Bike_class:
         self.right_detect_sign = 0
 
         for point_x in self.line_points_x:
-            if (self.dynamic_center_x - self.bike_args.find_current_x_delta_x
-                    < point_x < self.dynamic_center_x):
+            if (
+                self.dynamic_center_x - self.bike_args.find_current_x_delta_x
+                < point_x
+                < self.dynamic_center_x
+            ):
                 self.left_line_x.append(point_x)
                 cv2.circle(
                     self.warp_img, (point_x, self.y), 5, (255, 255, 255), -1
                 )
-            elif (self.dynamic_center_x < point_x <
-                  self.dynamic_center_x + self.bike_args.find_current_x_delta_x):
+            elif (
+                self.dynamic_center_x
+                < point_x
+                < self.dynamic_center_x + self.bike_args.find_current_x_delta_x
+            ):
                 self.right_line_x.append(point_x)
                 cv2.circle(
                     self.warp_img, (point_x, self.y), 5, (255, 255, 255), -1
                 )
 
-        left_expected = self.state in (State.left, State.left_to_center, State.center)
-        right_expected = self.state in (State.right, State.right_to_center, State.center)
+        left_expected = self.state in (
+            State.left,
+            State.left_to_center,
+            State.center,
+        )
+        right_expected = self.state in (
+            State.right,
+            State.right_to_center,
+            State.center,
+        )
         left_expected = left_expected or self.double_line_sign == 1
         right_expected = right_expected or self.double_line_sign == 1
 
         if left_expected and len(self.left_line_x) != 0:
             self.leftx_mean = int(np.mean(self.left_line_x))
-            cv2.line(self.warp_img, (self.leftx_mean, 0), (self.leftx_mean, 480), (255, 0, 0), 3)
+            cv2.line(
+                self.warp_img,
+                (self.leftx_mean, 0),
+                (self.leftx_mean, 480),
+                (255, 0, 0),
+                3,
+            )
             self.left_detect_sign = 1
 
         if right_expected and len(self.right_line_x) != 0:
             self.rightx_mean = int(np.mean(self.right_line_x))
-            cv2.line(self.warp_img, (self.rightx_mean, 0), (self.rightx_mean, 480), (255, 0, 0), 3)
+            cv2.line(
+                self.warp_img,
+                (self.rightx_mean, 0),
+                (self.rightx_mean, 480),
+                (255, 0, 0),
+                3,
+            )
             self.right_detect_sign = 1
 
         # 中线状态下任意一侧成功，都允许滑窗利用另一侧的历史拟合继续恢复。
@@ -338,13 +382,22 @@ class Bike_class:
         if right_expected:
             return self.right_detect_sign == 1
         return False
+
     def img_swap_windows(self):
         """用8层滑动窗口追踪车道像素，并分别更新左右二次拟合。"""
         margin = 35
         minpix = 25
         try:
-            left_expected = self.state in (State.left, State.center, State.left_to_center)
-            right_expected = self.state in (State.right, State.center, State.right_to_center)
+            left_expected = self.state in (
+                State.left,
+                State.center,
+                State.left_to_center,
+            )
+            right_expected = self.state in (
+                State.right,
+                State.center,
+                State.right_to_center,
+            )
             left_lane_inds = []
             right_lane_inds = []
             nwindows = 8
@@ -360,8 +413,12 @@ class Bike_class:
                 if left_expected:
                     win_xleft_low = self.leftx_mean - margin
                     win_xleft_high = self.leftx_mean + margin
-                    good_left_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
-                                      (nonzerox >= win_xleft_low) & (nonzerox < win_xleft_high)).nonzero()[0]
+                    good_left_inds = (
+                        (nonzeroy >= win_y_low)
+                        & (nonzeroy < win_y_high)
+                        & (nonzerox >= win_xleft_low)
+                        & (nonzerox < win_xleft_high)
+                    ).nonzero()[0]
                     left_lane_inds.append(good_left_inds)
                     if len(good_left_inds) > minpix:
                         self.leftx_mean = np.int32(np.mean(nonzerox[good_left_inds]))
@@ -369,8 +426,12 @@ class Bike_class:
                 if right_expected:
                     win_xright_low = self.rightx_mean - margin
                     win_xright_high = self.rightx_mean + margin
-                    good_right_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) &
-                                       (nonzerox >= win_xright_low) & (nonzerox < win_xright_high)).nonzero()[0]
+                    good_right_inds = (
+                        (nonzeroy >= win_y_low)
+                        & (nonzeroy < win_y_high)
+                        & (nonzerox >= win_xright_low)
+                        & (nonzerox < win_xright_high)
+                    ).nonzero()[0]
                     right_lane_inds.append(good_right_inds)
                     if len(good_right_inds) > minpix:
                         self.rightx_mean = np.int32(np.mean(nonzerox[good_right_inds]))
@@ -378,28 +439,50 @@ class Bike_class:
             # 左右两侧分别拟合。本帧某一侧没有足够点时保留上一帧拟合，
             # 避免单侧阴影或遮挡把另一侧的有效结果一并丢弃。
             if left_expected:
-                left_lane_inds = np.concatenate(left_lane_inds) if left_lane_inds else np.array([], dtype=np.int64)
+                left_lane_inds = (
+                    np.concatenate(left_lane_inds)
+                    if left_lane_inds
+                    else np.array([], dtype=np.int64)
+                )
                 leftx = nonzerox[left_lane_inds]
                 lefty = nonzeroy[left_lane_inds]
                 if len(leftx) >= 3:
                     self.left_fit = np.polyfit(lefty, leftx, 2)
                     self.left_fit[2] = self.left_fit[2] + 5
-                    _x = self.left_fit[0] * self.y ** 2 + self.left_fit[1] * self.y + self.left_fit[2]
-                    self.left_point_source = self.point_reverse_perspective((_x, self.y))
+                    _x = (
+                        self.left_fit[0] * self.y ** 2
+                        + self.left_fit[1] * self.y
+                        + self.left_fit[2]
+                    )
+                    self.left_point_source = self.point_reverse_perspective(
+                        (_x, self.y)
+                    )
 
             if right_expected:
-                right_lane_inds = np.concatenate(right_lane_inds) if right_lane_inds else np.array([], dtype=np.int64)
+                right_lane_inds = (
+                    np.concatenate(right_lane_inds)
+                    if right_lane_inds
+                    else np.array([], dtype=np.int64)
+                )
                 rightx = nonzerox[right_lane_inds]
                 righty = nonzeroy[right_lane_inds]
                 if len(rightx) >= 3:
                     self.right_fit = np.polyfit(righty, rightx, 2)
-                    if self.state == State.right or self.state == State.right_to_center:
+                    if self.state in (State.right, State.right_to_center):
                         self.right_fit[2] = self.right_fit[2] - 5
-                    _x = self.right_fit[0] * self.y ** 2 + self.right_fit[1] * self.y + self.right_fit[2]
-                    self.right_point_source = self.point_reverse_perspective((_x, self.y))
+                    _x = (
+                        self.right_fit[0] * self.y ** 2
+                        + self.right_fit[1] * self.y
+                        + self.right_fit[2]
+                    )
+                    self.right_point_source = self.point_reverse_perspective(
+                        (_x, self.y)
+                    )
 
             if self.state == State.center:
-                tracing_available = self.left_fit is not None and self.right_fit is not None
+                tracing_available = (
+                    self.left_fit is not None and self.right_fit is not None
+                )
             elif left_expected:
                 tracing_available = self.left_fit is not None
             elif right_expected:
@@ -413,9 +496,12 @@ class Bike_class:
             return tracing_available
         except Exception as e:
             self.error_flag = 1
-            print(f"img_swap_windows异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+            print(
+                f"img_swap_windows异常: {e}; state={self.state}, "
+                f"task={self.task}, error_flag={self.error_flag}, "
+                f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
+            )
             return False
-
 
     def img_get_error_x(self):
         """根据当前跟线状态生成目标轨迹，并计算横向控制误差。"""
@@ -423,28 +509,66 @@ class Bike_class:
             try:
                 if self.state in (State.left, State.left_to_center):
                     shifted_left_fit = np.copy(self.left_fit)
-                    shifted_left_fit[2] = shifted_left_fit[2] + self.bike_args.shifted_x + self.dynamic_shift_x
-                    self.x_mean = shifted_left_fit[0] * self.y ** 2 + shifted_left_fit[1] * self.y + shifted_left_fit[2]
-                    self.x_mean1 = shifted_left_fit[0] * self.y1 ** 2 + shifted_left_fit[1] * self.y1 + shifted_left_fit[2]
-                    bottomx = shifted_left_fit[0] * self.bottom_y ** 2 + shifted_left_fit[1] * self.bottom_y + shifted_left_fit[2]
+                    shifted_left_fit[2] += (
+                        self.bike_args.shifted_x + self.dynamic_shift_x
+                    )
+                    self.x_mean = (
+                        shifted_left_fit[0] * self.y ** 2
+                        + shifted_left_fit[1] * self.y
+                        + shifted_left_fit[2]
+                    )
+                    self.x_mean1 = (
+                        shifted_left_fit[0] * self.y1 ** 2
+                        + shifted_left_fit[1] * self.y1
+                        + shifted_left_fit[2]
+                    )
+                    bottomx = (
+                        shifted_left_fit[0] * self.bottom_y ** 2
+                        + shifted_left_fit[1] * self.bottom_y
+                        + shifted_left_fit[2]
+                    )
                     self.bottom_dis = 320 - bottomx
                     print("左侧或者左线向中线过渡")
                 elif self.state in (State.right, State.right_to_center):
                     shifted_right_fit = np.copy(self.right_fit)
-                    shifted_right_fit[2] = shifted_right_fit[2] - self.bike_args.shifted_x - self.dynamic_shift_x
-                    self.x_mean = shifted_right_fit[0] * self.y ** 2 + shifted_right_fit[1] * self.y + shifted_right_fit[2]
-                    self.x_mean1 = shifted_right_fit[0] * self.y1 ** 2 + shifted_right_fit[1] * self.y1 + shifted_right_fit[2]
-                    bottomx = shifted_right_fit[0] * self.bottom_y ** 2 + shifted_right_fit[1] * self.bottom_y + shifted_right_fit[2]
+                    shifted_right_fit[2] -= (
+                        self.bike_args.shifted_x + self.dynamic_shift_x
+                    )
+                    self.x_mean = (
+                        shifted_right_fit[0] * self.y ** 2
+                        + shifted_right_fit[1] * self.y
+                        + shifted_right_fit[2]
+                    )
+                    self.x_mean1 = (
+                        shifted_right_fit[0] * self.y1 ** 2
+                        + shifted_right_fit[1] * self.y1
+                        + shifted_right_fit[2]
+                    )
+                    bottomx = (
+                        shifted_right_fit[0] * self.bottom_y ** 2
+                        + shifted_right_fit[1] * self.bottom_y
+                        + shifted_right_fit[2]
+                    )
                     self.bottom_dis = bottomx - 320
                     print("右侧或者右线向中线过渡")
                 else:
                     # 正常巡线取左右拟合曲线的中间轨迹。
                     mid_fit = (self.left_fit + self.right_fit) / 2
-                    self.x_mean = mid_fit[0] * self.y ** 2 + mid_fit[1] * self.y + mid_fit[2]
-                    self.x_mean1 = mid_fit[0] * self.y1 ** 2 + mid_fit[1] * self.y1 + mid_fit[2]
+                    self.x_mean = (
+                        mid_fit[0] * self.y ** 2
+                        + mid_fit[1] * self.y
+                        + mid_fit[2]
+                    )
+                    self.x_mean1 = (
+                        mid_fit[0] * self.y1 ** 2
+                        + mid_fit[1] * self.y1
+                        + mid_fit[2]
+                    )
                     print("正常模式")
 
-                self.catch_point_source = self.point_reverse_perspective((self.x_mean, self.y))
+                self.catch_point_source = self.point_reverse_perspective(
+                    (self.x_mean, self.y)
+                )
                 # 转向控制固定使用y1高度，避免避障时动态改变y影响控制采样点。
                 self.x_error = self.x_mean1 - 320
                 if self.last_x_error is not None:
@@ -454,7 +578,11 @@ class Bike_class:
                     self.error_x_save_list.append(self.x_error)
             except Exception as e:
                 self.error_flag = 1
-                print(f"img_get_error_x异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+                print(
+                    f"img_get_error_x异常: {e}; state={self.state}, "
+                    f"task={self.task}, error_flag={self.error_flag}, "
+                    f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
+                )
 
     def img_transition_line_task(self):
         """锥桶绕行后，从单侧边线平滑过渡回双线中间。"""
@@ -1342,7 +1470,10 @@ class Bike_class:
         class DebugStreamHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/":
-                    page = b'<html><body><h1>Bike visual debug</h1><img src="/stream.mjpg"></body></html>'
+                    page = (
+                        b"<html><body><h1>Bike visual debug</h1>"
+                        b'<img src="/stream.mjpg"></body></html>'
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(page)))
