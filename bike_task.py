@@ -20,14 +20,14 @@ class State(Enum):
     right_to_center = 5 # 右线到中线的过渡段
 
 
-# 比赛任务按赛道出现顺序编号。静态平衡属于发车前准备，不进入视觉主循环。
-TASK_FOLLOW_LINE = 0
-TASK_TRAFFIC_LIGHT = 1
-TASK_OBSTACLE = 2
-TASK_SPEED_BUMP = 3
-TASK_SPRINT = 4
-TASK_STOP_LINE = 5
-TASK_FINISHED = 6
+# 巡线是所有行驶任务共用的基础能力，不单独占用task编号。
+# task只表示赛道事件，按实际出现顺序从0开始编号。
+TASK_TRAFFIC_LIGHT = 0
+TASK_OBSTACLE = 1
+TASK_SPEED_BUMP = 2
+TASK_SPRINT = 3
+TASK_STOP_LINE = 4
+TASK_FINISHED = 5
 
 TRAFFIC_LIGHT_NONE = 0
 TRAFFIC_LIGHT_RED = 1
@@ -128,8 +128,8 @@ class Bike_class:
         self.bottom_dis = 0 #底部横向距离
         self.bottom_y = 440 #底部y坐标
 
-        # 比赛从正常巡线开始，后续阶段由检测结果依次推进。
-        self.task = TASK_FOLLOW_LINE
+        # 发车后先巡线驶向红绿灯，后续赛道事件由检测结果依次推进。
+        self.task = TASK_TRAFFIC_LIGHT
         self.skip_block_nums = 0 #已经避开的障碍物数量
         self.last_block_state = State.center # 上一次障碍物的方向
         self.catch_block_times = 0 # 追踪同一障碍物相同方向的次数
@@ -166,6 +166,7 @@ class Bike_class:
         # 红绿灯连续帧确认状态。
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
         self.catch_traffic_light_time = 0
+        self.waiting_for_green = False
 
 
         # 周期控制
@@ -733,7 +734,8 @@ class Bike_class:
         #协议封装：按照特定格式打包数据
 
         #实时发送：通过串口下发执行指令
-        if self.error_flag != 1 and self.task not in (TASK_TRAFFIC_LIGHT, TASK_FINISHED):
+        if (self.error_flag != 1 and not self.waiting_for_green and
+                self.task != TASK_FINISHED):
             # 误差反相+基础增益，摄像头坐标系与车辆运动坐标系相反（左负右正 → 左正右负）
             self.x_error1 = self.x_error * (-1.3)
             self.x_error1 = int(self.x_error1)
@@ -1164,11 +1166,11 @@ class Bike_class:
 
     def traffic_light_detect_task(self):
         """巡线阶段确认红灯停车；停车阶段确认绿灯后通知控制端启动。"""
-        if self.task not in (TASK_FOLLOW_LINE, TASK_TRAFFIC_LIGHT):
+        if self.task != TASK_TRAFFIC_LIGHT:
             return False
 
         expected_sign = (
-            TRAFFIC_LIGHT_RED if self.task == TASK_FOLLOW_LINE else TRAFFIC_LIGHT_GREEN
+            TRAFFIC_LIGHT_GREEN if self.waiting_for_green else TRAFFIC_LIGHT_RED
         )
         traffic_light_sign = self.img_traffic_light_detect()
         if traffic_light_sign == expected_sign:
@@ -1189,11 +1191,12 @@ class Bike_class:
         if expected_sign == TRAFFIC_LIGHT_RED:
             self.ser.write(self.bike_args.traffic_light_stop_data)
             self.ser.flushOutput()
-            self.task = TASK_TRAFFIC_LIGHT
+            self.waiting_for_green = True
             print("连续检测到红灯，发送停车指令")
         else:
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.ser.flushOutput()
+            self.waiting_for_green = False
             self.task = TASK_OBSTACLE
             print("连续检测到绿灯，发送启动指令")
         print(f"self.task:{self.task}")

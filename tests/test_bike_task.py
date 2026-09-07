@@ -79,6 +79,7 @@ class BikeTaskTests(unittest.TestCase):
         bike.rightx_mean = 460
         bike.left_detect_sign = 0
         bike.right_detect_sign = 0
+        bike.waiting_for_green = False
         return bike
 
     def test_find_current_x_uses_bottom_and_rejects_empty_regions(self):
@@ -150,7 +151,6 @@ class BikeTaskTests(unittest.TestCase):
     def test_task_numbers_follow_competition_order(self):
         self.assertEqual(
             (
-                bike_task.TASK_FOLLOW_LINE,
                 bike_task.TASK_TRAFFIC_LIGHT,
                 bike_task.TASK_OBSTACLE,
                 bike_task.TASK_SPEED_BUMP,
@@ -158,12 +158,12 @@ class BikeTaskTests(unittest.TestCase):
                 bike_task.TASK_STOP_LINE,
                 bike_task.TASK_FINISHED,
             ),
-            tuple(range(7)),
+            tuple(range(6)),
         )
 
     def test_traffic_light_stops_on_red_and_starts_on_green(self):
         bike = self.make_bike()
-        bike.task = bike_task.TASK_FOLLOW_LINE
+        bike.task = bike_task.TASK_TRAFFIC_LIGHT
         bike.ser = _SerialRecorder()
         bike.bike_args = SimpleNamespace(
             traffic_light_confirm_frames=2,
@@ -177,23 +177,48 @@ class BikeTaskTests(unittest.TestCase):
         self.assertFalse(bike.traffic_light_detect_task())
         self.assertTrue(bike.traffic_light_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_TRAFFIC_LIGHT)
+        self.assertTrue(bike.waiting_for_green)
         self.assertEqual(bike.ser.writes, [b"stop"])
 
         bike.img_traffic_light_detect = lambda: bike_task.TRAFFIC_LIGHT_GREEN
         self.assertFalse(bike.traffic_light_detect_task())
         self.assertTrue(bike.traffic_light_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_OBSTACLE)
+        self.assertFalse(bike.waiting_for_green)
         self.assertEqual(bike.ser.writes, [b"stop", b"start"])
 
     def test_steering_packet_is_suppressed_while_waiting_for_green(self):
         bike = self.make_bike()
         bike.task = bike_task.TASK_TRAFFIC_LIGHT
+        bike.waiting_for_green = True
         bike.error_flag = 0
         bike.ser = _SerialRecorder()
 
         bike.serial_send_x()
 
         self.assertEqual(bike.ser.writes, [])
+
+    def test_steering_packet_exists_in_every_moving_task(self):
+        moving_tasks = (
+            bike_task.TASK_TRAFFIC_LIGHT,
+            bike_task.TASK_OBSTACLE,
+            bike_task.TASK_SPEED_BUMP,
+            bike_task.TASK_SPRINT,
+            bike_task.TASK_STOP_LINE,
+        )
+        for task in moving_tasks:
+            with self.subTest(task=task):
+                bike = self.make_bike()
+                bike.task = task
+                bike.error_flag = 0
+                bike.x_error = 0
+                bike.x_error_last = 100
+                bike.followlanes_only = 1
+                bike.ser = _SerialRecorder()
+
+                bike.serial_send_x()
+
+                self.assertEqual(len(bike.ser.writes), 1)
 
     def test_speed_bump_slows_then_accelerates_after_ten_seconds(self):
         bike = self.make_bike()
