@@ -1,23 +1,26 @@
-from sklearn.cluster import KMeans
-import numpy as np
-import cv2
-from enum import Enum
 import base64
 import math
-import serial
 import struct
-import time
 import threading
+import time
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cv2
+import numpy as np
+import serial
+from sklearn.cluster import KMeans
+
+
 cap = cv2.VideoCapture(0)
+
 
 class State(Enum):
     left = 1
     right = 2
     center = 3
-    left_to_center = 4 # 左线到中线的过渡段
-    right_to_center = 5 # 右线到中线的过渡段
+    left_to_center = 4  # 从左侧边线平滑回到中线
+    right_to_center = 5  # 从右侧边线平滑回到中线
 
 
 # 巡线是所有行驶任务共用的基础能力，不单独占用task编号。
@@ -33,112 +36,145 @@ TRAFFIC_LIGHT_NONE = 0
 TRAFFIC_LIGHT_RED = 1
 TRAFFIC_LIGHT_GREEN = 2
 
-class Bike_args:
-    def __init__(self):
-        # 图像阈值参数
-        # self.blue_low = np.array([77, 96, 70])
-        # self.blue_upper = np.array([141, 255, 255])
-        # 历史调参值还可从Git记录查看；下面这组是当前真正生效的蓝色范围。
-        self.blue_low  = np.array([65, 66, 60])
-        self.blue_upper = np.array([125, 254, 255])
 
-        # self.yellow_low = np.array([23, 82, 144])
-        # self.yellow_upper = np.array([180, 255, 255])
-        # # 黄
-        # self.yellow_low = np.array([23, 34, 144])
-        # self.yellow_upper = np.array([180, 255, 255])
-        # 当前有效黄色范围较宽，兼容高亮黄线；现场应重点复核饱和度下界。
+class Bike_args:
+    """集中保存需要现场标定的视觉参数和下位机通信数据包。"""
+
+    def __init__(self):
+        # 颜色阈值（OpenCV HSV）
+        self.blue_low = np.array([65, 66, 60])
+        self.blue_upper = np.array([125, 254, 255])
         self.yellow_low = np.array([23, 0, 144])
         self.yellow_upper = np.array([180, 255, 255])
-
         self.red_low1 = np.array([0, 43, 46])
         self.red_up1 = np.array([10, 255, 255])
         self.red_low2 = np.array([125, 43, 46])
         self.red_up2 = np.array([180, 255, 255])
-        # 绿灯HSV和面积门槛是待实车标定的初值。
         self.green_low = np.array([35, 43, 46])
         self.green_upper = np.array([90, 255, 255])
+
+        # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
         self.traffic_light_confirm_frames = 2
 
-        # self.yellow_low = np.array([23, 68, 144])
-        # self.yellow_upper = np.array([180, 255, 255])
+        # 巡线参数
+        self.find_current_x_delta_x = 160  # 动态中心左右两侧的粗搜索半宽
+        self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
-        # 寻线参数
-        self.find_current_x_delta_x = 160 # 以动态中心为基准，左右各自的粗搜索半宽
-        self.shifted_x = 17 # 跟随单侧车道线时的基础横向偏移
-        # 避障参数
+        # 锥桶检测参数
         self.block_detect_y = 180
-        self.block_detect_delta_y = 80 # ROI纵向范围：[block_detect_y-delta_y, block_detect_y)
-        self.block_h_upper = 20 # 锥桶轮廓最小高度；低于该值的轮廓会被过滤
-        # 停车线参数
+        self.block_detect_delta_y = 80  # ROI纵向范围为[100, 180)
+        self.block_h_upper = 20  # 锥桶轮廓最小高度
+
+        # 减速带和终点线共用的黄色横线检测参数
         self.stop_line1_detect_y = 400
-        # 通信数据
-        self.block_avoid_data = struct.pack("!BB",0xA5,0X01) #避障指令数据包
 
-        self.stop_line = struct.pack("!BB",0xA5,0X02) #停车线指令数据包
-
-        self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05) #人行横道指令数据包
-
-        self.speedup_data = struct.pack("!BB", 0xA5, 0x04) #加速指令数据包
-
-        # 红灯停车、绿灯启动暂时复用现有停车/加速包，联调时需要与控制端核对。
+        # 下位机数据包；复用关系必须在联调时与控制端确认
+        self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)
+        self.stop_line = struct.pack("!BB", 0xA5, 0x02)
+        self.speedup_data = struct.pack("!BB", 0xA5, 0x04)
+        self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05)  # 仅供旧斑马线代码使用
         self.traffic_light_stop_data = self.stop_line
         self.traffic_light_start_data = self.speedup_data
-
-        # 减速带复用已经与下位机对接过的减速指令；等待时间可在实车测试时调整。
         self.speed_bump_slowdown_data = self.block_avoid_data
         self.speed_bump_slowdown_seconds = 10.0
 
-        self.change_road_difx = 20
+        self.change_road_difx = 20  # 仅供旧变道代码使用
 
 
 class Bike_class:
+    """完成逐帧巡线、赛道事件识别和串口控制。"""
+
     def __init__(self):
-        # kmeans
-        self.kmeans = KMeans(n_clusters=2) #对左右车道线数据进行聚类
-        # 参数初始化
+        # 参数、透视矩阵与硬件接口
         self.bike_args = Bike_args()
-        # 透视矩阵参数
-        self.M = None #正向透视变换矩阵
-        self.M_inverse = None #反向透视变换矩阵
-        self.M_inverse_list = None #扁平化列表
-        self.get_warp_M() #进行透视变换
-        self.x_error_last=100
-    
-        # 串口初始化
-        self.ser = serial.Serial('/dev/ttyUSB0', 115200, timeout=0) #串口对象，用于与下位机通信
-        # 寻线
+        self.kmeans = KMeans(n_clusters=2)
+        self.M = None
+        self.M_inverse = None
+        self.M_inverse_list = None
+        self.get_warp_M()
+        self.ser = serial.Serial("/dev/ttyUSB0", 115200, timeout=0)
+
+        # 巡线状态与拟合结果
         self.state = State.center
-        self.dynamic_center_x = 250 # 动态中线x坐标
-
-        self.left_fit = None #左线多项式拟合参数，ax²+bx+c
+        self.dynamic_center_x = 250
+        self.left_fit = None  # 二次拟合系数[a, b, c]，即x=a*y²+b*y+c
         self.right_fit = None
-
-        # 过渡状态帧数计数
         self.skip_frame_times = 0
-        self.initial_skip_frame_times_deviate = 50 # 从中线偏向避障侧边线的帧数阈值
-        self.initial_skip_frame_times_back = 75 # 从避障侧边线回到中线的帧数阈值
-        self.shift_to_center_x = 0  # 边线到中线的偏移量，由左右线距离的一半减去shifted_x得到
-        self.to_center_x = 0 #左右线距离的一半
-        self.dynamic_shift_x = 0 #过渡状态动态偏移量随着帧数计数器从0到shift_to_center_x变化
+        self.initial_skip_frame_times_deviate = 50
+        self.initial_skip_frame_times_back = 75
+        self.shift_to_center_x = 0
+        self.to_center_x = 0
+        self.dynamic_shift_x = 0
+        self.bottom_dis = 0
+        self.bottom_y = 440
 
-
-        #距离计算
-        self.bottom_dis = 0 #底部横向距离
-        self.bottom_y = 440 #底部y坐标
-
-        # 发车后先巡线驶向红绿灯，后续赛道事件由检测结果依次推进。
+        # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
         self.task = TASK_TRAFFIC_LIGHT
-        self.skip_block_nums = 0 #已经避开的障碍物数量
-        self.last_block_state = State.center # 上一次障碍物的方向
-        self.catch_block_times = 0 # 追踪同一障碍物相同方向的次数
-        self.wait_back_center_flag = 0 # 旧赛制等待下位机回中确认的标志
-        self.block_nums = 3 # 旧赛制参数；当前正式流程按1个锥桶推进，不读取此值
+        self.waiting_for_green = False
 
-        self.followlanes_only = 1 # 1为普通循迹增益，0为锥桶避障增益
-        # 以下变道参数仅供历史函数使用，当前规则的main_task不会读取。
-        self.change_road_method = 3 
+        # 锥桶避障状态
+        self.skip_block_nums = 0
+        self.last_block_state = State.center
+        self.catch_block_times = 0
+        self.followlanes_only = 1  # 1为普通巡线增益，0为避障增益
+        self.block_detect_times = 0
+        self.side_rest_start_flag = 0
+        self.side_rest_time = 0
+
+        # 红绿灯与黄色横线状态
+        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
+        self.catch_traffic_light_time = 0
+        self.stop_line_times = 0
+        self.wait_speed_bump_clear_flag = 0
+        self.speed_bump_slowdown_start_time = None
+
+        # 当前帧及车道线检测中间结果
+        self.img = None
+        self.warp_img = None
+        self.edges = None
+        self.line_points_x = []
+        self.left_line_x = []
+        self.right_line_x = []
+        self.leftx_mean = 0
+        self.rightx_mean = 0
+        self.left_point_source = None
+        self.right_point_source = None
+        self.catch_point_source = None
+        self.left_detect_sign = 0
+        self.right_detect_sign = 0
+        self.double_line_sign = 0
+
+        # 多帧平滑、目标点和控制误差
+        self.rightx_mean_list = []
+        self.leftx_mean_list = []
+        self.x_mean_list = []  # 历史调试变量，正式流程未读取
+        self.x_mean = None
+        self.x_mean1 = None
+        self.x_error = None
+        self.last_x_error = None
+        self.x_error1 = 0
+        self.x_error_last = 100  # 首次发送转向量的哨兵值
+        self.error_flag = 0
+
+        # 图像尺寸与拟合曲线采样高度
+        self.img_size = (640, 480)
+        self.y = 160  # 反透视、绘图和障碍ROI参考高度，避障时动态变化
+        self.y1 = 150  # 实际横向控制误差的固定采样高度
+
+        # 调试功能默认关闭，不参与正式控制
+        self.wait_back_center_flag_debug = 0
+        self.record_flag = 0
+        self.error_x_save_list = []
+        self.debug_stream_server = None
+        self.debug_stream_thread = None
+        self.debug_stream_frame = None
+        self.debug_stream_lock = threading.Lock()
+
+        # 以下变量和模板只供旧赛制函数使用，main_task不会读取
+        self.wait_back_center_flag = 0
+        self.block_nums = 3
+        self.change_road_method = 3
         self.arrow_detect_upy = 260
         self.arrow_detect_downy = 480
         self.arrow_detect_deltax = 22
@@ -147,12 +183,9 @@ class Bike_class:
         self.catch_arrow_time = 0
         self.arrow_wait = 0
         self.change_index = 0
-        self.near_dis = 5      #x_error绝对值小于near_dis，则从本道内靠边一侧，准备变道
+        self.near_dis = 5
         self.t3_times = 0
         self.t4_times = 0
-
-
-        # 以下斑马线参数仅供历史函数使用，当前规则的main_task不会读取。
         self.crossroad_method = 2
         self.last_crossroad_sign = 0
         self.road_detect_ratio = 0.15
@@ -162,80 +195,15 @@ class Bike_class:
         self.crossroad_detect_deltax = 25
         self.crossroad_detect_deltay = 10
         self.crossroad_mission_complete = 0
-
-        # 红绿灯连续帧确认状态。
-        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
-        self.catch_traffic_light_time = 0
-        self.waiting_for_green = False
-
-
-        # 周期控制
-        self.block_detect_times = 0
-        self.stop_line_times = 0
-        self.wait_speed_bump_clear_flag = 0
-        self.speed_bump_slowdown_start_time = None
-        self.side_rest_start_flag = 0
-        self.side_rest_time = 0
-
-
         self.remain_looptime = 0
-
-        # 全局变量
-        self.img = None
-        self.warp_img = None
-        self.edges = None
-
-        self.line_points_x = [] # 霍夫检测后未过滤的结果
-        self.left_line_x = [] # 过滤后的左线
-        self.right_line_x = [] # 过滤后的右线
-
-        self.leftx_mean = 0
-        self.left_point_source = None
-        self.rightx_mean = 0
-        self.right_point_source = None
-        self.catch_point_source = None
-
-        self.left_detect_sign = 0
-        self.right_detect_sign = 0
-        self.double_line_sign = 0
-
-        self.rightx_mean_list = []
-        self.leftx_mean_list = []
-        self.x_mean_list = []
-        self.x_mean = None  
-        self.x_mean1 = None
-        self.x_error = None
-        self.last_x_error = None
-        # 串口发送前可能读取，使用中性初值避免首次有效循迹前未初始化。
-        self.x_error1 = 0
-        self.stop_skip_times = 0 # 历史停车计数；当前终点逻辑使用stop_line_times
-
-        self.error_flag = 0
-
-        self.img_size = (640, 480)
-        self.y = 160 # 拟合点反透视及障碍ROI参考高度，会在避障过渡中动态变化
-        self.y1 = 150 # 实际横向控制误差的固定采样高度
-        # 调试变量
-        self.wait_back_center_flag_debug = 0
-        self.record_flag = 0
-        self.error_x_save_list = []
-
-        # 远程调试默认完全关闭，只有显式调用start_debug_stream后才创建HTTP服务。
-        self.debug_stream_server = None
-        self.debug_stream_thread = None
-        self.debug_stream_frame = None
-        self.debug_stream_lock = threading.Lock()
-
-
+        self.stop_skip_times = 0
         self.img_left = cv2.imread("left.png")
         self.img_right = cv2.imread("right.png")
-
         self.img_left_small = cv2.resize(self.img_left, (60, 120)) if self.img_left is not None else None
         self.img_right_small = cv2.resize(self.img_right, (60, 120)) if self.img_right is not None else None
         if self.img_left_small is None or self.img_right_small is None:
             print("箭头模板图片缺失，历史箭头识别函数将保持停用")
-        
-    
+
     def get_warp_M(self):
         objdx = 200
         objdy = 230
