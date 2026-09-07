@@ -29,6 +29,10 @@ TASK_SPRINT = 4
 TASK_STOP_LINE = 5
 TASK_FINISHED = 6
 
+TRAFFIC_LIGHT_NONE = 0
+TRAFFIC_LIGHT_RED = 1
+TRAFFIC_LIGHT_GREEN = 2
+
 class Bike_args:
     def __init__(self):
         # 图像阈值参数
@@ -54,6 +58,11 @@ class Bike_args:
         self.red_up1 = np.array([10, 255, 255])
         self.red_low2 = np.array([125, 43, 46])
         self.red_up2 = np.array([180, 255, 255])
+        # 绿灯HSV和面积门槛是待实车标定的初值。
+        self.green_low = np.array([35, 43, 46])
+        self.green_upper = np.array([90, 255, 255])
+        self.traffic_light_min_area = 100
+        self.traffic_light_confirm_frames = 2
 
         # self.yellow_low = np.array([23, 68, 144])
         # self.yellow_upper = np.array([180, 255, 255])
@@ -75,6 +84,10 @@ class Bike_args:
         self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05) #人行横道指令数据包
 
         self.speedup_data = struct.pack("!BB", 0xA5, 0x04) #加速指令数据包
+
+        # 红灯停车、绿灯启动暂时复用现有停车/加速包，联调时需要与控制端核对。
+        self.traffic_light_stop_data = self.stop_line
+        self.traffic_light_start_data = self.speedup_data
 
         # 减速带复用已经与下位机对接过的减速指令；等待时间可在实车测试时调整。
         self.speed_bump_slowdown_data = self.block_avoid_data
@@ -153,6 +166,10 @@ class Bike_class:
         self.crossroad_detect_deltax = 25
         self.crossroad_detect_deltay = 10
         self.crossroad_mission_complete = 0
+
+        # 红绿灯连续帧确认状态。
+        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
+        self.catch_traffic_light_time = 0
 
 
         # 周期控制
@@ -1117,6 +1134,77 @@ class Bike_class:
 
             except Exception as e:
                 print(f"crosswalk_detect_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+
+    def img_traffic_light_detect(self):
+        """按HSV颜色面积返回当前最明显的红灯或绿灯。"""
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            traffic_hsv = cv2.cvtColor(self.img, cv2.COLOR_BGR2HSV)
+            red_mask1 = cv2.inRange(traffic_hsv, self.bike_args.red_low1, self.bike_args.red_up1)
+            red_mask2 = cv2.inRange(traffic_hsv, self.bike_args.red_low2, self.bike_args.red_up2)
+            red_mask = cv2.bitwise_or(red_mask1, red_mask2)
+            green_mask = cv2.inRange(traffic_hsv, self.bike_args.green_low, self.bike_args.green_upper)
+
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
+            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
+            green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, kernel)
+            green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
+
+            def max_contour_area(mask):
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                return max((cv2.contourArea(contour) for contour in contours), default=0.0)
+
+            red_area = max_contour_area(red_mask)
+            green_area = max_contour_area(green_mask)
+            min_area = self.bike_args.traffic_light_min_area
+            if red_area < min_area and green_area < min_area:
+                return TRAFFIC_LIGHT_NONE
+            if red_area >= green_area:
+                return TRAFFIC_LIGHT_RED
+            return TRAFFIC_LIGHT_GREEN
+        except Exception as e:
+            print(f"img_traffic_light_detect异常: {e}; task={self.task}")
+            return TRAFFIC_LIGHT_NONE
+
+    def traffic_light_detect_task(self):
+        """巡线阶段确认红灯停车；停车阶段确认绿灯后通知控制端启动。"""
+        if self.task not in (TASK_FOLLOW_LINE, TASK_TRAFFIC_LIGHT):
+            return False
+
+        expected_sign = (
+            TRAFFIC_LIGHT_RED if self.task == TASK_FOLLOW_LINE else TRAFFIC_LIGHT_GREEN
+        )
+        traffic_light_sign = self.img_traffic_light_detect()
+        if traffic_light_sign == expected_sign:
+            if traffic_light_sign == self.last_traffic_light_sign:
+                self.catch_traffic_light_time += 1
+            else:
+                self.last_traffic_light_sign = traffic_light_sign
+                self.catch_traffic_light_time = 1
+        else:
+            self.last_traffic_light_sign = traffic_light_sign
+            self.catch_traffic_light_time = 0
+
+        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+            return False
+
+        self.catch_traffic_light_time = 0
+        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
+        if expected_sign == TRAFFIC_LIGHT_RED:
+            self.ser.write(self.bike_args.traffic_light_stop_data)
+            self.ser.flushOutput()
+            self.task = TASK_TRAFFIC_LIGHT
+            print("连续检测到红灯，发送停车指令")
+        else:
+            self.ser.write(self.bike_args.traffic_light_start_data)
+            self.ser.flushOutput()
+            self.task = TASK_OBSTACLE
+            print("连续检测到绿灯，发送启动指令")
+        print(f"self.task:{self.task}")
+        return True
     
 
     def main_task(self):
@@ -1130,16 +1218,18 @@ class Bike_class:
         # - 透视变换(生成鸟瞰图)
         # - 边缘检测(Canny)
         # - 创建锥桶屏蔽区域
-        self.img_preprocess() # 2.图像预处理
+        # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
+        self.traffic_light_detect_task() # 2. 红灯停车、绿灯启动
+        self.img_preprocess() # 3.图像预处理
         # - 检测图像中的直线
         # - 过滤角度不符合的线(>15°)
         # - 计算直线在检测高度(y)的x坐标
-        self.img_HoughLines()   # 3. 霍夫变换初步检测车道线
+        self.img_HoughLines()   # 4. 霍夫变换初步检测车道线
         # 霍夫检测初
         # - 将检测点分为左右车道线
         # - 基于当前状态过滤无效点
         # - 计算左右车道线的平均位置
-        hough_found = self.img_HoughLines_filter()  # 4. 过滤霍夫检测结果
+        hough_found = self.img_HoughLines_filter()  # 5. 过滤霍夫检测结果
         # Hough只是粗定位。只有本帧粗定位失败时才从图像底部重新捕获，
         # 避免fallback覆盖正常Hough结果，也避免一帧失败锁死后续滑窗。
         if not hough_found:
@@ -1149,7 +1239,7 @@ class Bike_class:
         # - 使用多项式拟合车道线曲线
         # - 将结果转换回原始图像坐标   
         if hough_found:
-            self.img_swap_windows()  # 5. 滑动窗口法精确定位车道线
+            self.img_swap_windows()  # 6. 滑动窗口法精确定位车道线
         else:
             self.error_flag = 1
             print(f"粗定位与重捕获均失败: state={self.state}, task={self.task}")
@@ -1158,30 +1248,30 @@ class Bike_class:
         # - 根据当前状态计算目标路径
         # - 计算车辆中心与目标路径的偏差
         # - 应用滤波平滑误差信号
-        self.img_get_error_x() # 6. 计算横向偏差(error_x)
+        self.img_get_error_x() # 7. 计算横向偏差(error_x)
         # 过滤结果+逻辑判断 获取error_x
         # - 将误差转换为转向控制量 
         # - 根据任务状态调整增益
         # - 打包数据并通过串口发送
-        self.serial_send_x()    # 7. 通过串口发送控制指令
+        self.serial_send_x()    # 8. 通过串口发送控制指令
         # - 检测蓝色锥桶障碍物
         # - 确定障碍物位置(左/右)
         # - 触发避障路径规划
-        self.detect_block_task()    # 8. 障碍物检测与避障
+        self.detect_block_task()    # 9. 障碍物检测与避障
 
         #self.stop_line_detect_task()
 
         # - 在弯道中动态调整中心线
         # - 使用K-means聚类过滤噪声
-        self.img_dynamic_center_task() # 9. 动态中心线计算
+        self.img_dynamic_center_task() # 10. 动态中心线计算
         # - 管理从边线到中线的过渡
         # - 动态调整偏移量
         # - 状态切换控制
-        self.img_transition_line_task() # 10. 车道线过渡处理
+        self.img_transition_line_task() # 11. 车道线过渡处理
         # 当前规则没有斑马线、箭头识别与跨车道变道，这些历史函数保留但不进入正式主流程。
-        self.speed_bump_detect_task() # 11. 减速带检测后发送减速指令
-        self.speed_bump_recovery_task() # 12. 非阻塞计时，到时发送加速指令
-        self.stop_line_detect_task() # 13. 终点黄色停车线
+        self.speed_bump_detect_task() # 12. 减速带检测后发送减速指令
+        self.speed_bump_recovery_task() # 13. 非阻塞计时，到时发送加速指令
+        self.stop_line_detect_task() # 14. 终点黄色停车线
         return self.error_flag != 1
 
     def img_find_current_x(self):
