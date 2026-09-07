@@ -46,13 +46,15 @@ class Bike_args:
         self.blue_upper = np.array([125, 254, 255])
         self.yellow_low = np.array([23, 0, 144])
         self.yellow_upper = np.array([180, 255, 255])
-        self.red_low1 = np.array([0, 43, 46])
-        self.red_up1 = np.array([10, 255, 255])
-        self.red_low2 = np.array([125, 43, 46])
-        self.red_up2 = np.array([180, 255, 255])
-        self.green_low = np.array([35, 43, 46])
-        self.green_upper = np.array([90, 255, 255])
 
+        self.red_low1 = np.array([0,80,150])
+        self.red_up1  = np.array([10,255,255])
+
+        self.red_low2 = np.array([160,80,150])
+        self.red_up2  = np.array([180,255,255])
+        
+        self.green_low = np.array([35,80,120])
+        self.green_upper = np.array([90,255,255])
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
         self.traffic_light_confirm_frames = 2
