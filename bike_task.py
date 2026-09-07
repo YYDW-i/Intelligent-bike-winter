@@ -546,42 +546,51 @@ class Bike_class:
     # ===== 旧赛制保留：跨车道过渡（正式主流程不调用） =====
     # 本方法中的task数字属于旧赛制，与当前TASK_*编号不兼容。
     def get_to_another_road_task(self):
-        # 旧赛制Task 2～4的变道状态管理。
+        """旧赛制Task 2～4：渐变偏移到另一车道，再回到双线中间。"""
+        if self.task not in (2, 3, 4):
+            return
 
-        #变道启动阶段：从当前车道向目标车道偏移
+        if self.state in (State.left, State.right):
+            self.skip_frame_times += 1
+            self.dynamic_shift_x = self.interpolate_inv(
+                0,
+                self.shift_to_center_x,
+                45,
+                self.skip_frame_times,
+            )
 
-        #过渡阶段：稳定行驶到目标车道中心
+        if self.state not in (State.left_to_center, State.right_to_center):
+            return
 
-        #任务完成处理：切换回正常模式并触发加速指令
-        if self.task == 2 or self.task == 3 or self.task == 4:
-            if self.state == State.left or self.state == State.right:
-                self.skip_frame_times += 1 # 帧计数器递增
-                # 动态偏移量计算（反向插值递减）
-                #shift_to_center_x：车道中心到边线的理论距离
+        self.skip_frame_times += 1
+        self.dynamic_shift_x = self.interpolate_value(
+            0,
+            int(self.shift_to_center_x / 1.1),
+            45,
+            self.skip_frame_times,
+        )
+        right_ready = (
+            self.state == State.right_to_center
+            and self.skip_frame_times > 65
+            and abs(self.x_error1) < 20
+        )
+        left_ready = (
+            self.state == State.left_to_center
+            and self.skip_frame_times > 75
+            and abs(self.x_error1) < 20
+        )
+        if not (right_ready or left_ready):
+            return
 
-                #使用interpolate_inv实现偏移量递减（从最大值到0）
-                self.dynamic_shift_x = self.interpolate_inv(0, self.shift_to_center_x, 45, self.skip_frame_times)
-                
-            #过渡阶段（向中线回归）
-            if self.state == State.left_to_center or self.state == State.right_to_center:
-                self.skip_frame_times += 1
-                self.dynamic_shift_x = self.interpolate_value(0, int(self.shift_to_center_x / 1.1), 45, self.skip_frame_times)
-                # 过渡完成条件（右线45帧，左线50帧）
-                if (self.skip_frame_times > 65 and self.state == State.right_to_center and abs(self.x_error1)<20) or (self.skip_frame_times > 75 and self.state == State.left_to_center and abs(self.x_error1)<20):
-                    # 在这里切换回中线
-                    self.state = State.center
-                    print(f"self.state:{self.state}")
-                    #1为决定跟踪车道线
-                    self.followlanes_only = 1
-                    print("get_to_another_road:back_to_center")
-                    self.dynamic_shift_x = 0 # 一定要将这个变量清零
-                    # 绕过3个障碍物后不检测障碍物 只检测停车黄线
-                    self.skip_frame_times = 0
+        self.state = State.center
+        self.followlanes_only = 1
+        self.dynamic_shift_x = 0
+        self.skip_frame_times = 0
+        print("旧赛制变道完成，恢复双线中间巡线")
+        if self.task == 4:
+            self.task = 5
+            print(f"旧赛制任务: {self.task}")
 
-                    if self.task == 4: # 如果是最终阶段
-                        self.task = 5 # 进入下一任务
-                        print(f"self.task:{self.task}")
-                        
     # ===== 当前正式巡线控制 =====
     def img_dynamic_center_task(self):
         """聚类最近的单侧车道线位置，更新弯道中的动态中心。"""
@@ -693,355 +702,225 @@ class Bike_class:
 
     # ===== 旧赛制保留：箭头、变道和斑马线（正式主流程不调用） =====
     def arrow_detect_task(self):
-        # 历史赛制Task 2箭头模板检测；当前main_task不调用。
+        """旧赛制Task 2：分别计算左右箭头模板的匹配结果。"""
+        if self.task != 2 or self.state != State.center or self.change_index != 0:
+            return
+        if self.img_left_small is None or self.img_right_small is None:
+            return
 
-        #ROI区域提取：动态确定箭头检测区域
+        arrow_detect_img = self.warp_img[
+            self.arrow_detect_upy:self.arrow_detect_downy,
+            int(self.leftx_mean + self.arrow_detect_deltax):int(
+                self.rightx_mean - self.arrow_detect_deltax
+            ),
+        ]
+        if (
+            arrow_detect_img.size == 0
+            or arrow_detect_img.shape[0] < self.img_left_small.shape[0]
+            or arrow_detect_img.shape[1] < self.img_left_small.shape[1]
+        ):
+            return
 
-        #模板匹配：使用左右箭头模板进行双向匹配
-
-        #结果分析：确定箭头方向及置信度
-        #当处于变道模式下，车辆居中时，未开始变道时
-        if self.task == 2 and self.state == State.center and self.change_index == 0:
-            if self.img_left_small is None or self.img_right_small is None:
-                return
-            arrow_detect_img = self.warp_img[self.arrow_detect_upy:self.arrow_detect_downy,int(self.leftx_mean + self.arrow_detect_deltax):int(self.rightx_mean - self.arrow_detect_deltax)]
-            if (arrow_detect_img.size == 0 or
-                    arrow_detect_img.shape[0] < self.img_left_small.shape[0] or
-                    arrow_detect_img.shape[1] < self.img_left_small.shape[1]):
-                return
-            #左箭头模板匹配
-            #参数：待检测区域，左箭头模版，相似度度量方法
-            #此处为归一化平方差匹配法，更适合处理光照变化（相比相关系数法）
-            # TM_SQDIFF_NORMED	最小差异（理想匹配）	最大差异（最差匹配）	仅需min系列
-            # TM_CCORR_NORMED	最小相关（最差匹配）	最大相关（理想匹配）	仅需max系列
-            # TM_CCOEFF_NORMED	最小相关系数（最差）	最大相关系数（理想）	仅需max系列
-
-            results_left = cv2.matchTemplate(arrow_detect_img, self.img_left_small, cv2.TM_SQDIFF_NORMED)
-            #minValue_l：最佳匹配值（越小越匹配）
-     
-            #minLoc_l：匹配位置坐标
-            #另外两个为匹配结果最大相似值与位置坐标
-            minValue_l, maxValue_l, minLoc_l, maxLoc_l = cv2.minMaxLoc(results_left)
-
-            results_right = cv2.matchTemplate(arrow_detect_img, self.img_right_small, cv2.TM_SQDIFF_NORMED)
-            minValue_r, maxValue_r, minLoc_r, maxLoc_r = cv2.minMaxLoc(results_right)
-
-        
-
+        # TM_SQDIFF_NORMED的最小值越小，模板匹配程度越高。
+        results_left = cv2.matchTemplate(
+            arrow_detect_img,
+            self.img_left_small,
+            cv2.TM_SQDIFF_NORMED,
+        )
+        cv2.minMaxLoc(results_left)
+        results_right = cv2.matchTemplate(
+            arrow_detect_img,
+            self.img_right_small,
+            cv2.TM_SQDIFF_NORMED,
+        )
+        cv2.minMaxLoc(results_right)
 
     def change_road_detect_task(self):
-        # 历史赛制箭头确认与变道状态机；当前main_task不调用。
-
-        #箭头检测：通过模板匹配识别左右箭头
-
-        #方向决策：根据检测结果确定变道方向
-
-        #状态转换：管理变道全过程的状态机
+        """旧赛制：连续确认箭头方向并管理跨车道状态。"""
         if self.task == 2 and self.state == State.center and self.change_index == 0:
             if self.img_left_small is None or self.img_right_small is None:
                 return
-            #箭头检测区域参数
-            arrow_detect_img = self.warp_img[self.arrow_detect_upy:self.arrow_detect_downy,int(self.leftx_mean + self.arrow_detect_deltax):int(self.rightx_mean - self.arrow_detect_deltax)]
-            if (arrow_detect_img.size == 0 or
-                    arrow_detect_img.shape[0] < self.img_left_small.shape[0] or
-                    arrow_detect_img.shape[1] < self.img_left_small.shape[1]):
-                return
-            
-            results_left = cv2.matchTemplate(arrow_detect_img, self.img_left_small, cv2.TM_SQDIFF_NORMED)
-            #查找最大最小匹配值及其位置
-            
-            #results_left = cv2.matchTemplate(arrow_detect_img, self.img_left_small, cv2.TM_CCOEFF_NORMED)
-            minValue_l, maxValue_l, minLoc_l, maxLoc_l = cv2.minMaxLoc(results_left)
-            results_right = cv2.matchTemplate(arrow_detect_img, self.img_right_small, cv2.TM_SQDIFF_NORMED)
-            #results_right = cv2.matchTemplate(arrow_detect_img, self.img_right_small, cv2.TM_CCOEFF_NORMED)
-            minValue_r, maxValue_r, minLoc_r, maxLoc_r = cv2.minMaxLoc(results_right)
-            print(f"最小左匹配:{minValue_l}")
-            print(f"最大左匹配:{maxValue_l}")
-            print(f"最小右匹配:{minValue_r}")
-            print(f"最大右匹配:{maxValue_r}")
 
-            if minValue_l <= 0.5 or minValue_r <= 0.5: # 经验阈值
-                if minValue_l < minValue_r:
-                    self.change_road_direction = 2 # 向左变道
+            arrow_detect_img = self.warp_img[
+                self.arrow_detect_upy:self.arrow_detect_downy,
+                int(self.leftx_mean + self.arrow_detect_deltax):int(
+                    self.rightx_mean - self.arrow_detect_deltax
+                ),
+            ]
+            if (
+                arrow_detect_img.size == 0
+                or arrow_detect_img.shape[0] < self.img_left_small.shape[0]
+                or arrow_detect_img.shape[1] < self.img_left_small.shape[1]
+            ):
+                return
+
+            results_left = cv2.matchTemplate(
+                arrow_detect_img,
+                self.img_left_small,
+                cv2.TM_SQDIFF_NORMED,
+            )
+            min_value_left, _, _, _ = cv2.minMaxLoc(results_left)
+            results_right = cv2.matchTemplate(
+                arrow_detect_img,
+                self.img_right_small,
+                cv2.TM_SQDIFF_NORMED,
+            )
+            min_value_right, _, _, _ = cv2.minMaxLoc(results_right)
+            print(
+                f"箭头模板差异: left={min_value_left}, "
+                f"right={min_value_right}"
+            )
+
+            if min_value_left <= 0.5 or min_value_right <= 0.5:
+                # 1表示向右变道，2表示向左变道。
+                if min_value_left < min_value_right:
+                    self.change_road_direction = 2
                 else:
-                    self.change_road_direction = 1 # 向右变道
-                #多帧确认机制
-                #抗抖动设计：
-                #需连续帧检测到相同方向才触发动作
-                # 实际代码仍要求同方向连续2帧，达到门槛后才触发。
+                    self.change_road_direction = 1
+
+                # 同一方向连续出现两帧才确认，减少单帧误识别。
                 if self.last_change_road_direction == self.change_road_direction:
-                    self.catch_arrow_time = self.catch_arrow_time + 1
+                    self.catch_arrow_time += 1
                     if self.catch_arrow_time >= 2:
                         self.catch_arrow_time = 0
-                        #变道阶段索引：未开始0  已开始1
                         self.change_index = 1
-                        if self.change_road_direction == 1:
-                            print("变道:moving_right")
-                        else:
-                            print("变道:moving_left")
-
+                        print(f"旧赛制变道方向: {self.change_road_direction}")
                 else:
                     self.last_change_road_direction = self.change_road_direction
                     self.catch_arrow_time = 0
 
-
-            # cv2.rectangle(self.warp_img, (int(self.leftx_mean + self.arrow_detect_deltax), self.arrow_detect_upy), (int(self.rightx_mean - self.arrow_detect_deltax), self.arrow_detect_downy), (0, 255, 255), 3)
-            # arrow_detect_img = self.warp_img[self.arrow_detect_upy:self.arrow_detect_downy,int(self.leftx_mean + self.arrow_detect_deltax):int(self.rightx_mean - self.arrow_detect_deltax)]
-            # arrow_hsv = cv2.cvtColor(arrow_detect_img, cv2.COLOR_BGR2HSV)
-            # arrow_mask = cv2.inRange(arrow_hsv, self.bike_args.blue_low, self.bike_args.blue_upper)
-
-            # arrow_element = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-            # arrow_mask = cv2.erode(arrow_mask, arrow_element, iterations=2)
-            # #arrow_mask = cv2.morphologyEx(arrow_mask, cv2.MORPH_OPEN, arrow_element, iterations=1)
-
-            # contours, hierarchy = cv2.findContours(arrow_mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-            # x_coor = []
-            # y_coor = []
-            # w_coor = []
-            # h_coor = []
-            # arc_len_record = []
-            # if len(contours) == 2:
-            #     for cnt in contours:
-            #         x, y, w, h = cv2.boundingRect(cnt)
-            #         x_coor.append(x)
-            #         y_coor.append(y)
-            #         w_coor.append(w)
-            #         h_coor.append(h)
-            #         arc_len = cv2.arcLength(cnt, True)
-            #         arc_len_record.append(arc_len)
-            #         cv2.rectangle(arrow_detect_img, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                    
-            #         cv2.rectangle(self.warp_img, (int(self.leftx_mean + self.arrow_detect_deltax) + x, self.arrow_detect_upy + y), (int(self.leftx_mean + self.arrow_detect_deltax) + x + w, self.arrow_detect_upy + y + h), (0, 255, 0), 2)
-                
-            #     if self.change_road_method == 1:
-            #         arrow_left_dis = abs(x_coor[0] - x_coor[1])
-            #         arrow_right_dis = abs(x_coor[0] + w_coor[0] - x_coor[1] - w_coor[1])
-            #         if arrow_left_dis > arrow_right_dis:
-            #             self.change_road_direction = 1      #to right lane
-            #         else:
-            #             self.change_road_direction = 2      #to left lane
-            #     elif self.change_road_method == 2 or self.change_road_method == 3:
-            #         if arc_len_record[0] > arc_len_record[1]:
-            #             arrow_arc_index = 1
-            #             arrow_bigger_index = 0
-            #         else:
-            #             arrow_arc_index = 0
-            #             arrow_bigger_index = 1
-            #         arrow_M = cv2.moments(contours[arrow_arc_index])
-            #         if arrow_M["m00"] != 0:
-            #             arrow_figure_cx = int(arrow_M["m10"] / arrow_M["m00"])
-            #             if self.change_road_method == 2:
-            #                 if arrow_figure_cx > x_coor[arrow_bigger_index] + w_coor[arrow_bigger_index] / 2:
-            #                     self.change_road_direction = 1
-            #                 else:
-            #                     self.change_road_direction = 2
-                            
-            #                 # if arrow_figure_cx < x_coor[arrow_arc_index] + w_coor[arrow_arc_index] / 2:
-            #                 #     self.change_road_direction = 1
-            #                 # else:
-            #                 #     self.change_road_direction = 2
-
-            #             elif self.change_road_method == 3:
-            #                 arrow_check_deltax = 6
-            #                 arrow_mask_inv = cv2.bitwise_not(arrow_mask)
-            #                 arrow_kernel = np.ones((3, 3), np.uint8)
-            #                 arrow_frame1 = cv2.morphologyEx(arrow_mask_inv, cv2.MORPH_CLOSE, arrow_kernel)
-            #                 detect_center_x = int(x_coor[arrow_arc_index] + w_coor[arrow_arc_index] / 2)
-            #                 detect_center_y = y_coor[arrow_arc_index] + 3
-            #                 arrow_detect_value_left = arrow_frame1.item(detect_center_y, detect_center_x - arrow_check_deltax)
-            #                 arrow_detect_value_right = arrow_frame1.item(detect_center_y, detect_center_x + arrow_check_deltax)
-            #                 while arrow_detect_value_left == arrow_detect_value_right and detect_center_y <= y_coor[arrow_arc_index] + h_coor[arrow_arc_index] / 2:
-            #                     detect_center_y = detect_center_y + 1
-            #                     arrow_detect_value_left = arrow_frame1.item(detect_center_y, detect_center_x - arrow_check_deltax)
-            #                     arrow_detect_value_right = arrow_frame1.item(detect_center_y, detect_center_x + arrow_check_deltax)
-            #                 if arrow_detect_value_left == 0 and arrow_detect_value_right == 255:
-            #                     self.change_road_direction = 2
-            #                 else:
-            #                     self.change_road_direction = 1
-                
-                # if self.last_change_road_direction == self.change_road_direction and y_coor[0] >= 2 and y_coor[1] >= 2 and h_coor[1] >= 80:
-                #     self.catch_arrow_time = self.catch_arrow_time + 1
-                #     if self.catch_arrow_time >= 2:
-                        
-                #         self.catch_arrow_time = 0
-                #         self.change_index = 1
-                #         if self.change_road_direction == 1:
-                #             print("moving_right")
-                #         else:
-                #             print("moving_left")
-
-                # else:
-                #     self.last_change_road_direction = self.change_road_direction
-                #     self.catch_arrow_time = 0
-        
-
-        #变道准备阶段
-        if self.task == 2 and self.arrow_wait > 0:
-            self.arrow_wait = self.arrow_wait + 1
-            if self.arrow_wait >= 6:
-                print("changeroad:start changing")
-                self.arrow_wait = 0
-                
-                #更改行驶状态
-                #0：未检测到箭头  1：向右变道  2：向左变道
-                if self.last_change_road_direction == 1:
-                    self.state = State.right
-                    print(f"self.state:{self.state}")
-                elif self.last_change_road_direction == 2:
-                    self.state = State.left
-                    print(f"self.state:{self.state}")
-
-                self.task = 3
-                print(f"self.task:{self.task}")
-                
-                #shift_to_center_x：当前车道中心到目标车道中心的距离
-                #to_center_x：最终目标位置偏移量
-                self.shift_to_center_x = int((self.rightx_mean-self.leftx_mean)/2) - self.bike_args.shifted_x
-                self.to_center_x = self.shift_to_center_x + self.bike_args.shifted_x
-                #self.shift_to_center_x = int(self.shift_to_center_x / 1.1)
-                
-        #变道执行控制
-        if self.task == 3:
-            if self.skip_frame_times >= (60 / 1.1):
-                self.task = 4
-                print(f"self.task:{self.task}")
-                self.skip_frame_times = 0
-                print("changeroad:ready to cross")
-                self.bike_args.shifted_x = -20 # 反向补偿
-                if self.state == State.right:
-                    self.state = State.left_to_center
-                    print(f"self.state:{self.state}")
-                    self.dynamic_center_x = self.rightx_mean + self.to_center_x - 20
-                elif self.state == State.left:
-                    self.state = State.right_to_center
-                    print(f"self.state:{self.state}")
-                    self.dynamic_center_x = self.leftx_mean - self.to_center_x + 20
-                # self.t3_times = self.t3_times + 1
-                # if self.t3_times >= 15:
-                #     self.task = 4
-                #     print("ready to cross")
-                #     self.bike_args.shifted_x = 35
-                #     if self.state == State.right:
-                #         self.state = State.left
-                #         self.dynamic_center_x = self.rightx_mean + self.to_center_x - 20
-                #     elif self.state == State.left:
-                #         self.state = State.right
-                #         self.dynamic_center_x = self.leftx_mean - self.to_center_x + 20
-        #回归中线触发
-        if self.task == 7 and (self.state == State.right or self.state == State.left):
-            if abs(self.x_error) <= self.near_dis:
-                print("changeroad:ready_to_center")
-                if self.state == State.right:
-                    self.state = State.right_to_center
-                    print(f"self.state:{self.state}")
-                elif self.state == State.left:
-                    self.state = State.left_to_center
-                    print(f"self.state:{self.state}")
-                #当横向误差≤5像素时开始回归
-                #1.8倍增益加速回归过程
-                self.shift_to_center_x = int(self.shift_to_center_x * 1.8)
-                # self.t4_times = self.t4_times + 1
-                # if self.t4_times >= 15:
-                #     print("cross done")
-                #     if self.state == State.right:
-                #         self.state = State.right_to_center
-                #     elif self.state == State.left:
-                #         self.state = State.left_to_center
-        
-        #确保其他模块完成操作后再启动变道
+        # 等待下位机确认上一动作结束，再启动变道。
         if self.task == 2 and self.wait_back_center_flag == 1:
             if self.get_back_center_flag() == 1:
                 self.arrow_wait = 1
                 self.wait_back_center_flag = 0
 
+        if self.task == 2 and self.arrow_wait > 0:
+            self.arrow_wait += 1
+            if self.arrow_wait >= 6:
+                self.arrow_wait = 0
+                if self.last_change_road_direction == 1:
+                    self.state = State.right
+                elif self.last_change_road_direction == 2:
+                    self.state = State.left
+                self.task = 3
+                self.shift_to_center_x = (
+                    int((self.rightx_mean - self.leftx_mean) / 2)
+                    - self.bike_args.shifted_x
+                )
+                self.to_center_x = self.shift_to_center_x + self.bike_args.shifted_x
+                print(f"旧赛制开始变道: state={self.state}, task={self.task}")
 
-    
+        if self.task == 3:
+            if self.skip_frame_times >= (60 / 1.1):
+                self.task = 4
+                self.skip_frame_times = 0
+                self.bike_args.shifted_x = -20
+                if self.state == State.right:
+                    self.state = State.left_to_center
+                    self.dynamic_center_x = self.rightx_mean + self.to_center_x - 20
+                elif self.state == State.left:
+                    self.state = State.right_to_center
+                    self.dynamic_center_x = self.leftx_mean - self.to_center_x + 20
+                print(f"旧赛制准备回中: state={self.state}, task={self.task}")
+
+        if self.task == 7 and self.state in (State.right, State.left):
+            if abs(self.x_error) <= self.near_dis:
+                if self.state == State.right:
+                    self.state = State.right_to_center
+                elif self.state == State.left:
+                    self.state = State.left_to_center
+                # 放大偏移量，加快旧赛制的回中过程。
+                self.shift_to_center_x = int(self.shift_to_center_x * 1.8)
+                print(f"旧赛制触发回中: state={self.state}")
+
     def crosswalk_detect_task(self):
-        # 历史赛制斑马线检测；其task==1现已与红绿灯阶段冲突，当前main_task禁止调用。
-        if self.task == 1 and self.state == State.center:
-            try:
-                detect_left = self.leftx_mean + self.crossroad_detect_deltax + 5
-                detect_right = self.rightx_mean - self.crossroad_detect_deltax + 5
-                if detect_right <= detect_left:
-                    return
-                crosswalk_detect_img = self.warp_img[self.crossroad_detect_upy:self.crossroad_detect_downy, detect_left:detect_right]
-                if crosswalk_detect_img.size == 0:
-                    return
-                
-                # crosswalk_hsv = cv2.cvtColor(crosswalk_detect_img, cv2.COLOR_BGR2HSV)
-                # crosswalk_mask = cv2.inRange(crosswalk_hsv, self.bike_args.red_low1, self.bike_args.red_up1)
-                # crosswalk_mask_inv = cv2.bitwise_not(crosswalk_mask)
-                # crosswalk_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-                # crosswalk_mask_inv = cv2.morphologyEx(crosswalk_mask_inv, cv2.MORPH_OPEN, crosswalk_kernel, iterations=2)
-                # crosswalk_mask_inv = cv2.morphologyEx(crosswalk_mask_inv, cv2.MORPH_CLOSE, crosswalk_kernel, iterations=2)
-                # contours, hierarchy = cv2.findContours(crosswalk_mask_inv, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        """旧赛制Task 1：用白色条纹的底部对齐或面积占比识别斑马线。"""
+        if self.task != 1 or self.state != State.center:
+            return False
 
-                #另一种思路
-                crosswalk_gray = cv2.cvtColor(crosswalk_detect_img, cv2.COLOR_BGR2GRAY)
-                ret, crosswalk_thresh = cv2.threshold(crosswalk_gray, 200, 255, cv2.THRESH_BINARY)
-                kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-                crosswalk_thresh_pro = cv2.morphologyEx(crosswalk_thresh, cv2.MORPH_OPEN, kernel)
-                contours, hierarchy = cv2.findContours(crosswalk_thresh_pro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        try:
+            detect_left = self.leftx_mean + self.crossroad_detect_deltax + 5
+            detect_right = self.rightx_mean - self.crossroad_detect_deltax + 5
+            if detect_right <= detect_left:
+                return False
 
-                cv2.rectangle(self.warp_img, (detect_left, self.crossroad_detect_upy), (detect_right, self.crossroad_detect_downy), (0, 255, 0), 3)
-                #self.show_image(crosswalk_thresh_pro, 0)
+            crosswalk_detect_img = self.warp_img[
+                self.crossroad_detect_upy:self.crossroad_detect_downy,
+                detect_left:detect_right,
+            ]
+            if crosswalk_detect_img.size == 0:
+                return False
 
-                road_sign = 0
-                bottom_coor = []
-                road_detect_bar_area = []
-                #底部对齐检测
-                #人行横道检测方法
-                if self.crossroad_method == 1:
-                    if len(contours) >= 5:
-                        crossroad_index = 0
-                        for cnt in contours:
-                            x, y, w, h = cv2.boundingRect(cnt)
-                            bottom_coor.append(y + h)
-                        bottom_mean = np.mean(bottom_coor) #求平均值
-                        for bot in bottom_coor:
-                            if abs(bot - bottom_mean) <= self.crossroad_detect_deltay:
-                                crossroad_index = crossroad_index + 1
-                        if crossroad_index >= 5:
-                            road_sign = 1
-                        else:
-                            road_sign = 0
-                #面积占比检测,对不规则或部分遮挡的斑马线更具鲁棒性
-                elif self.crossroad_method == 2:
-                    for cnt in contours:
-                        x, y, w, h = cv2.boundingRect(cnt)
-                        road_detect_bar_area.append(w * h)
-                    total_area = np.sum(np.array(road_detect_bar_area))
-                    sum_area = (self.crossroad_detect_downy - self.crossroad_detect_upy) * (detect_right - detect_left)
-                    print(f"面积:{total_area / sum_area}")
-                    #大于等于人行横道面积比例阈值
-                    if total_area / sum_area >= self.road_detect_ratio:
-                        road_sign = 1
-                    else:
-                        road_sign = 0
+            crosswalk_gray = cv2.cvtColor(
+                crosswalk_detect_img,
+                cv2.COLOR_BGR2GRAY,
+            )
+            _, crosswalk_thresh = cv2.threshold(
+                crosswalk_gray,
+                200,
+                255,
+                cv2.THRESH_BINARY,
+            )
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+            crosswalk_thresh = cv2.morphologyEx(
+                crosswalk_thresh,
+                cv2.MORPH_OPEN,
+                kernel,
+            )
+            contours, _ = cv2.findContours(
+                crosswalk_thresh,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE,
+            )
 
-                
-                if road_sign == self.last_crossroad_sign and road_sign == 1:
-                    self.catch_crossroad_time = self.catch_crossroad_time + 1
-                    # 需连续2帧确认
-                    if self.catch_crossroad_time >= 2:
-                        # 发送0xA505指令
-                        self.ser.write(self.bike_args.crosswalk_data)
-                        self.ser.flushOutput()
-                        #将避障后返回中线的标志位置设为1等待
-                        self.wait_back_center_flag = 1
-                        self.catch_crossroad_time = 0
-                        print("detect crosswalk")
-                        self.last_crossroad_sign = 0
-                        #人行横道任务完成标志位置设为1完成
-                        self.crossroad_mission_complete = 1
-                        self.task = 2
-                        print(f"self.task:{self.task}")
-                else:
-                    self.last_crossroad_sign = road_sign
+            road_sign = 0
+            if self.crossroad_method == 1 and len(contours) >= 5:
+                bottom_coordinates = []
+                for contour in contours:
+                    _, y, _, height = cv2.boundingRect(contour)
+                    bottom_coordinates.append(y + height)
+                bottom_mean = np.mean(bottom_coordinates)
+                aligned_bars = sum(
+                    abs(bottom - bottom_mean) <= self.crossroad_detect_deltay
+                    for bottom in bottom_coordinates
+                )
+                road_sign = int(aligned_bars >= 5)
+            elif self.crossroad_method == 2:
+                bar_areas = []
+                for contour in contours:
+                    _, _, width, height = cv2.boundingRect(contour)
+                    bar_areas.append(width * height)
+                total_area = np.sum(np.array(bar_areas))
+                roi_area = (
+                    self.crossroad_detect_downy - self.crossroad_detect_upy
+                ) * (detect_right - detect_left)
+                area_ratio = total_area / roi_area
+                print(f"旧赛制斑马线面积占比: {area_ratio}")
+                road_sign = int(area_ratio >= self.road_detect_ratio)
+
+            if road_sign == self.last_crossroad_sign and road_sign == 1:
+                self.catch_crossroad_time += 1
+                if self.catch_crossroad_time >= 2:
+                    self.ser.write(self.bike_args.crosswalk_data)
+                    self.ser.flushOutput()
+                    self.wait_back_center_flag = 1
                     self.catch_crossroad_time = 0
-
-            except Exception as e:
-                print(f"crosswalk_detect_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
+                    self.last_crossroad_sign = 0
+                    self.crossroad_mission_complete = 1
+                    self.task = 2
+                    print("旧赛制斑马线确认完成")
+                    return True
+            else:
+                self.last_crossroad_sign = road_sign
+                self.catch_crossroad_time = 0
+        except Exception as e:
+            print(
+                f"crosswalk_detect_task异常: {e}; state={self.state}, "
+                f"task={self.task}, error_flag={self.error_flag}, "
+                f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
+            )
+        return False
 
     # ===== 当前正式比赛任务 =====
     def img_traffic_light_detect(self):
@@ -1305,29 +1184,27 @@ class Bike_class:
 
     # ===== 旧赛制保留：下位机回中确认（正式主流程不调用） =====
     def get_back_center_flag(self):
-        # 历史赛制串口回中确认；内部task数字不适用于当前正式流程。
-        #检查串口缓冲区中是否有至少5字节的数据待读取
-        if self.ser.in_waiting >= 5:
-            #包含5个整数的元组（header, command, data1, data2, checksum）
-            #header (1字节): 帧头，通常为固定值(如0xA5)，用于标识数据包的开始
-            #command (1字节): 指令类型，表示下位机执行的操作或状态
-            #data1, data2 (各1字节): 数据字段，可能包含附加信息或参数
-            #checksum (1字节): 校验和用于验证数据完整性
-            whether_done_data = self.ser.read(5)
-            if len(whether_done_data) != 5:
-                print(f"get_back_center_flag串口短读: expected=5, actual={len(whether_done_data)}")
-                return 0
-            #使用struct.unpack将字节数据解析为整数元组
-            whether_done_data = struct.unpack(">5B", whether_done_data)
-            self.ser.flushInput()
-            if whether_done_data[1] == 1 and self.task == 0:
-                return 1
-            elif whether_done_data[1] == 4 and self.task == 2:
-                return 1
-            else:
-                return 0
-        else:
+        """旧赛制：读取5字节状态包，判断下位机是否已完成回中。"""
+        if self.ser.in_waiting < 5:
             return 0
+
+        whether_done_data = self.ser.read(5)
+        if len(whether_done_data) != 5:
+            print(
+                "get_back_center_flag串口短读: "
+                f"expected=5, actual={len(whether_done_data)}"
+            )
+            return 0
+
+        # 状态包格式：[帧头][指令][数据1][数据2][校验]。
+        whether_done_data = struct.unpack(">5B", whether_done_data)
+        self.ser.flushInput()
+        command = whether_done_data[1]
+        if command == 1 and self.task == 0:
+            return 1
+        if command == 4 and self.task == 2:
+            return 1
+        return 0
 
 
     # ===== 当前正式比赛任务（续） =====
