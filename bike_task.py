@@ -38,10 +38,7 @@ class Bike_args:
         # 图像阈值参数
         # self.blue_low = np.array([77, 96, 70])
         # self.blue_upper = np.array([141, 255, 255])
-        # self.blue_low = np.array([62, 92, 70])
-        self.blue_low = np.array([62, 92, 60])
-        self.blue_upper = np.array([141, 254, 255])
-
+        # 历史调参值还可从Git记录查看；下面这组是当前真正生效的蓝色范围。
         self.blue_low  = np.array([65, 66, 60])
         self.blue_upper = np.array([125, 254, 255])
 
@@ -50,7 +47,7 @@ class Bike_args:
         # # 黄
         # self.yellow_low = np.array([23, 34, 144])
         # self.yellow_upper = np.array([180, 255, 255])
-        # 白+黄
+        # 当前有效黄色范围较宽，兼容高亮黄线；现场应重点复核饱和度下界。
         self.yellow_low = np.array([23, 0, 144])
         self.yellow_upper = np.array([180, 255, 255])
 
@@ -68,12 +65,12 @@ class Bike_args:
         # self.yellow_upper = np.array([180, 255, 255])
 
         # 寻线参数
-        self.find_current_x_delta_x = 160 # 寻找左右线的距离
-        self.shifted_x = 17 # 线偏移量
+        self.find_current_x_delta_x = 160 # 以动态中心为基准，左右各自的粗搜索半宽
+        self.shifted_x = 17 # 跟随单侧车道线时的基础横向偏移
         # 避障参数
         self.block_detect_y = 180
-        self.block_detect_delta_y = 80 # 检测高度为block_detect_y到block_detect_y-block_detect_delta_y
-        self.block_h_upper = 20 # 障碍物在窗内的高度的最大值 37
+        self.block_detect_delta_y = 80 # ROI纵向范围：[block_detect_y-delta_y, block_detect_y)
+        self.block_h_upper = 20 # 锥桶轮廓最小高度；低于该值的轮廓会被过滤
         # 停车线参数
         self.stop_line1_detect_y = 400
         # 通信数据
@@ -120,9 +117,8 @@ class Bike_class:
 
         # 过渡状态帧数计数
         self.skip_frame_times = 0
-        # 80
-        self.initial_skip_frame_times_deviate = 50 #过渡状态的帧数阈值
-        self.initial_skip_frame_times_back = 75 #过渡状态的帧数阈值(从中线回到边线)
+        self.initial_skip_frame_times_deviate = 50 # 从中线偏向避障侧边线的帧数阈值
+        self.initial_skip_frame_times_back = 75 # 从避障侧边线回到中线的帧数阈值
         self.shift_to_center_x = 0  # 边线到中线的偏移量，由左右线距离的一半减去shifted_x得到
         self.to_center_x = 0 #左右线距离的一半
         self.dynamic_shift_x = 0 #过渡状态动态偏移量随着帧数计数器从0到shift_to_center_x变化
@@ -137,11 +133,11 @@ class Bike_class:
         self.skip_block_nums = 0 #已经避开的障碍物数量
         self.last_block_state = State.center # 上一次障碍物的方向
         self.catch_block_times = 0 # 追踪同一障碍物相同方向的次数
-        self.wait_back_center_flag = 0 #避障后等待返回中线的标志
-        self.block_nums = 3 # 障碍物数量
+        self.wait_back_center_flag = 0 # 旧赛制等待下位机回中确认的标志
+        self.block_nums = 3 # 旧赛制参数；当前正式流程按1个锥桶推进，不读取此值
 
-        self.followlanes_only = 1 #是否跟踪车道线，1是0否
-        #detect change-road-sign and direction
+        self.followlanes_only = 1 # 1为普通循迹增益，0为锥桶避障增益
+        # 以下变道参数仅供历史函数使用，当前规则的main_task不会读取。
         self.change_road_method = 3 
         self.arrow_detect_upy = 260
         self.arrow_detect_downy = 480
@@ -156,7 +152,7 @@ class Bike_class:
         self.t4_times = 0
 
 
-        #detect crossroad 
+        # 以下斑马线参数仅供历史函数使用，当前规则的main_task不会读取。
         self.crossroad_method = 2
         self.last_crossroad_sign = 0
         self.road_detect_ratio = 0.15
@@ -209,18 +205,15 @@ class Bike_class:
         self.x_mean1 = None
         self.x_error = None
         self.last_x_error = None
-        # 这两个变量会在首次成功循迹/停车线检测前被读取，使用中性初值避免未初始化异常。
+        # 串口发送前可能读取，使用中性初值避免首次有效循迹前未初始化。
         self.x_error1 = 0
-        self.stop_skip_times = 0
+        self.stop_skip_times = 0 # 历史停车计数；当前终点逻辑使用stop_line_times
 
         self.error_flag = 0
 
         self.img_size = (640, 480)
-        # self.y = 40
-        self.y = 150
-        self.y = 160
-        self.y1 = 150
-        # self.y = 20
+        self.y = 160 # 拟合点反透视及障碍ROI参考高度，会在避障过渡中动态变化
+        self.y1 = 150 # 实际横向控制误差的固定采样高度
         # 调试变量
         self.wait_back_center_flag_debug = 0
         self.record_flag = 0
@@ -271,12 +264,9 @@ class Bike_class:
         current_value = end_value - step * current_times
         return int(current_value)
     
-    def img_preprocess(self):#self.edges中间矩形覆盖的位置是Canny检测的边缘，其余为黑色，并且特地屏蔽了蓝色的锥桶
-        # 降低亮度，中值滤波去噪，透视变换，边缘检测创建锥桶屏蔽区域
-        #Lab颜色空间中:
-        # L分量用于表示像素的亮度，取值范围是[0,100],表示从纯黑到纯白；
-        # a表示从红色到绿色的范围，取值范围是[127,-128]；
-        # b表示从黄色到蓝色的范围，取值范围是[127,-128]
+    def img_preprocess(self):
+        # 降低LAB亮度、中值滤波、透视变换和Canny；最后只保留中央区域并屏蔽蓝锥桶。
+        # OpenCV的8位LAB三个通道都存为0～255；这里只把L通道乘0.9。
         if self.img is not None:
             lab_img = cv2.cvtColor(self.img, cv2.COLOR_BGR2LAB)
             lab_img[:,:,0] = lab_img[:,:,0] * 0.9
@@ -290,7 +280,7 @@ class Bike_class:
 
             #if self.leftx_mean != None and self.rightx_mean != None:
 
-            # 在逆透视图像hsv中提取蓝色锥桶
+            # 在鸟瞰图HSV中提取蓝色锥桶，并反转为“非锥桶区域”掩膜。
             warp_img_hsv = cv2.cvtColor(self.warp_img, cv2.COLOR_BGR2HSV)
             blue_mask_white = cv2.inRange(warp_img_hsv, self.bike_args.blue_low,self.bike_args.blue_upper)
             blue_mask_white = cv2.bitwise_not(blue_mask_white)
@@ -327,7 +317,8 @@ class Bike_class:
         #         self.edges = cv2.bitwise_and(self.edges, self.edges, mask=light_mask)
 
 
-    def img_HoughLines(self):  #根据直线解析式得出在y=90时的x坐标
+    def img_HoughLines(self):
+        # 检测近竖直直线，并由极坐标直线方程求其在self.y处的x坐标。
         #将霍夫检测的直线x坐标清空
         self.line_points_x.clear()
         # lines = cv2.HoughLines(self.edges, 2, np.pi / 180, threshold=200)
@@ -339,7 +330,8 @@ class Bike_class:
                 theta_degree = np.degrees(theta) #将弧度制转化为角度制
                 if theta_degree > 90:
                     theta_degree = 180 - theta_degree
-                #与竖直方向夹角超过15度的直线不处理
+                # theta是法线与x轴夹角；折算后也就是直线偏离竖直方向的角度。
+                # 偏离竖直方向超过40度的直线不参与车道线粗定位。
                 if np.abs(theta_degree) > 40:
                     continue
                 elif np.abs(theta) == 0:
@@ -348,8 +340,7 @@ class Bike_class:
                 else:
                     m = -1 / np.tan(theta)
                     b = rho / np.sin(theta)
-                    # y=mx+b 取y=90
-                    #根据直线解析式得出在y=90时的x坐标
+                    # 由y=m*x+b反解直线在当前检测高度self.y处的x。
                     self.line_points_x.append(int((self.y-b)/m))
 
 
@@ -495,9 +486,9 @@ class Bike_class:
                     # 2. 动态偏移量 self.dynamic_shift_x（用于过渡状态）
                     #+线偏移量+过渡状态动态偏移量
                     shifted_left_fit[2] = shifted_left_fit[2] + self.bike_args.shifted_x + self.dynamic_shift_x
-                    # 计算在主要检测高度(self.y)处的x坐标（二次曲线求值）
+                    # self.y用于可视化、反透视和障碍ROI参考。
                     self.x_mean = shifted_left_fit[0] * self.y ** 2 + shifted_left_fit[1] * self.y + shifted_left_fit[2]
-                    # 计算在次要检测高度(self.y1)处的x坐标（用于冗余校验）
+                    # self.y1是实际横向控制误差使用的检测高度。
                     self.x_mean1 = shifted_left_fit[0] * self.y1 ** 2 + shifted_left_fit[1] * self.y1 + shifted_left_fit[2]
                     # 计算在底部高度(self.bottom_y)处的x坐标（用于距离计算）
                     bottomx = shifted_left_fit[0] * self.bottom_y ** 2 + shifted_left_fit[1] * self.bottom_y + shifted_left_fit[2]
@@ -567,9 +558,9 @@ class Bike_class:
                     self.side_rest_start_flag = 1
             # 休息阶段
             if self.side_rest_start_flag == 1:
-                self.y = 370 # 提高检测线高度（更远视野）
+                self.y = 370 # 图像y向下增大：临时把检测点下移到更近处
                 self.side_rest_time += 1
-                if self.side_rest_time >= 50: # 持续40帧（约1.3秒@30fps）
+                if self.side_rest_time >= 50: # 持续50帧（约1.7秒@30fps）
                     self.side_rest_time = 0
                     self.side_rest_start_flag = 0
                     print("rest_done,turn_to_center")
@@ -580,7 +571,7 @@ class Bike_class:
                     elif self.state == State.right:
                         self.state = State.right_to_center
                         print(f"self.state:{self.state}")
-                    self.y = 270 # 恢复中等检测高度
+                    self.y = 270 # 开始回中线时先把检测点上移
 
                     
             #向中线过渡阶段
@@ -627,8 +618,10 @@ class Bike_class:
 
 
     
+    # ===== 历史赛制保留代码：以下变道/箭头/斑马线方法不由main_task调用 =====
+    # 其中的task数字属于旧赛制，与当前TASK_*编号不兼容，不能混入正式主流程。
     def get_to_another_road_task(self):
-        #该方法专门处理变道任务（Task 2-4）的状态管理，实现：
+        # 旧赛制Task 2～4的变道状态管理。
 
         #变道启动阶段：从当前车道向目标车道偏移
 
@@ -752,15 +745,15 @@ class Bike_class:
                 self.x_error1 *= 1.4  # 较高增益提升响应
                 self.x_error1 = int(self.x_error1)
 
-            if self.x_error1 < 0: # 左偏修正
+            if self.x_error1 < 0: # 负向控制量补偿
                 self.x_error1 = int(self.x_error1 * 1.15)
-            elif self.x_error1 > 0: # 右偏修正
+            elif self.x_error1 > 0: # 正向控制量补偿
                 #车辆左右转向机构可能存在不对称特性（如舵机安装角度、轮胎磨损等）
                 self.x_error1 = int(self.x_error1 * 1.3) 
 
-            if self.x_error1 <= -60: # 右转最大限幅
+            if self.x_error1 <= -60: # 负向最大限幅
                 self.x_error1 = -60
-            elif self.x_error1 >= 50: # 左转最大限幅
+            elif self.x_error1 >= 50: # 正向最大限幅
                 self.x_error1 = 50
             if self.x_error_last ==100:
                 self.x_error_last=self.x_error1
@@ -776,8 +769,8 @@ class Bike_class:
             # 0xA5：帧起始标志  
             # 0x00：转向控制指令  
             # HIGH/LOW：16位有符号整型（补码表示）
-            #！BBBB：4个无符号字节
-            #十六进制即右移两位，取低八位即最后两位
+            # !BBBB：按网络字节序发送4个无符号字节。
+            # 将有符号控制量的16位补码拆成高8位和低8位。
             print("x_error1:",self.x_error1)
             error_x_packdata = struct.pack("!BBBB",0xA5,0x00,(self.x_error1 >> 8) & 0xFF,self.x_error1 & 0xFF)
             self.ser.write(error_x_packdata) # 发送
@@ -785,7 +778,7 @@ class Bike_class:
 
 
     def arrow_detect_task(self):
-        #该方法在特定任务阶段（Task 2）检测车道箭头标志，核心功能：
+        # 历史赛制Task 2箭头模板检测；当前main_task不调用。
 
         #ROI区域提取：动态确定箭头检测区域
 
@@ -822,7 +815,7 @@ class Bike_class:
 
 
     def change_road_detect_task(self):
-        #该方法实现箭头检测与变道决策，包含三个核心阶段：
+        # 历史赛制箭头确认与变道状态机；当前main_task不调用。
 
         #箭头检测：通过模板匹配识别左右箭头
 
@@ -860,7 +853,7 @@ class Bike_class:
                 #多帧确认机制
                 #抗抖动设计：
                 #需连续帧检测到相同方向才触发动作
-                #原始设计为2帧确认，优化为1帧以提高响应速度
+                # 实际代码仍要求同方向连续2帧，达到门槛后才触发。
                 if self.last_change_road_direction == self.change_road_direction:
                     self.catch_arrow_time = self.catch_arrow_time + 1
                     if self.catch_arrow_time >= 2:
@@ -1049,7 +1042,7 @@ class Bike_class:
 
     
     def crosswalk_detect_task(self):
-        #系统处于人行横道检测任务阶段
+        # 历史赛制斑马线检测；其task==1现已与红绿灯阶段冲突，当前main_task禁止调用。
         if self.task == 1 and self.state == State.center:
             try:
                 detect_left = self.leftx_mean + self.crossroad_detect_deltax + 5
@@ -1136,7 +1129,7 @@ class Bike_class:
                 print(f"crosswalk_detect_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
 
     def img_traffic_light_detect(self):
-        """按HSV颜色面积返回当前最明显的红灯或绿灯。"""
+        """在原图全幅按HSV轮廓面积返回最明显的红灯或绿灯。"""
         if self.img is None:
             return TRAFFIC_LIGHT_NONE
 
@@ -1222,7 +1215,7 @@ class Bike_class:
         self.traffic_light_detect_task() # 2. 红灯停车、绿灯启动
         self.img_preprocess() # 3.图像预处理
         # - 检测图像中的直线
-        # - 过滤角度不符合的线(>15°)
+        # - 过滤偏离竖直方向超过40°的线
         # - 计算直线在检测高度(y)的x坐标
         self.img_HoughLines()   # 4. 霍夫变换初步检测车道线
         # 霍夫检测初
@@ -1235,7 +1228,7 @@ class Bike_class:
         if not hough_found:
             hough_found = self.img_find_current_x()
         # - 在鸟瞰图上划分多个窗口
-        # - 沿车道线方向追踪像素点2
+        # - 沿车道线方向追踪像素点
         # - 使用多项式拟合车道线曲线
         # - 将结果转换回原始图像坐标   
         if hough_found:
@@ -1251,15 +1244,13 @@ class Bike_class:
         self.img_get_error_x() # 7. 计算横向偏差(error_x)
         # 过滤结果+逻辑判断 获取error_x
         # - 将误差转换为转向控制量 
-        # - 根据任务状态调整增益
+        # - 根据普通循迹/避障模式调整增益
         # - 打包数据并通过串口发送
         self.serial_send_x()    # 8. 通过串口发送控制指令
         # - 检测蓝色锥桶障碍物
         # - 确定障碍物位置(左/右)
         # - 触发避障路径规划
         self.detect_block_task()    # 9. 障碍物检测与避障
-
-        #self.stop_line_detect_task()
 
         # - 在弯道中动态调整中心线
         # - 使用K-means聚类过滤噪声
@@ -1351,7 +1342,7 @@ class Bike_class:
                                 for item in contours:
                                     x, y, w, h = cv2.boundingRect(item)
                                     #过滤条件：
-                                    #高度小于 block_h_upper，即小于障碍物在检测窗口的最大高度阈值
+                                    # 高度小于block_h_upper（最小高度门槛）的轮廓会被过滤
                                     #宽度小于 13 像素
                                     if h < self.bike_args.block_h_upper or w < 13:
                                         continue
@@ -1359,7 +1350,7 @@ class Bike_class:
                                         block_list.append((x,y,w,h))
                                 if (len(block_list) == 1):
                                     x, y, w, h = block_list[0]
-                                    #？？？？？？？？？？？？？？
+                                    # 用蓝色像素均值相对ROI中心的位置判断锥桶在左侧还是右侧。
                                     if (block_detect_leftx + block_meanx < detect_center):
                                         block_state = State.left
                                     # if (block_detect_leftx + x + w/2 < detect_center):
@@ -1414,9 +1405,8 @@ class Bike_class:
                     except Exception as e:
                         print(f"detect_block_task异常: {e}; state={self.state}, task={self.task}, error_flag={self.error_flag}, leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}")
 
-    #这是一个实例方法，用于检查串口数据并确定是否需要返回中心位置
-    #主要用于任务状态监控和转换
     def get_back_center_flag(self):
+        # 历史赛制串口回中确认；内部task数字不适用于当前正式流程。
         #检查串口缓冲区中是否有至少5字节的数据待读取
         if self.ser.in_waiting >= 5:
             #包含5个整数的元组（header, command, data1, data2, checksum）
@@ -1443,7 +1433,7 @@ class Bike_class:
 
     def img_yellow_line_detect(self):
         # 减速带与终点线按规则先后出现，因此复用原停车线检测参数识别黄色横向目标，
-        # 不新增未经实车标定的颜色、ROI或Hough阈值。
+        # 黄色HSV、底部ROI和Hough阈值均沿用原代码，仍需实车标定。
         if (self.img is None or self.state != State.center or self.error_flag == 1 or
                 self.left_point_source is None or self.right_point_source is None):
             return False
