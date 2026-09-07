@@ -1261,8 +1261,10 @@ class Bike_class:
         self.img_transition_line_task() # 11. 车道线过渡处理
         # 当前规则没有斑马线、箭头识别与跨车道变道，这些历史函数保留但不进入正式主流程。
         self.speed_bump_detect_task() # 12. 减速带检测后发送减速指令
-        self.speed_bump_recovery_task() # 13. 非阻塞计时，到时发送加速指令
-        self.stop_line_detect_task() # 14. 终点黄色停车线
+        speed_bump_recovered = self.speed_bump_recovery_task() # 13. 非阻塞计时，到时发送加速指令
+        if not speed_bump_recovered:
+            # 加速包发出的同一帧不检查终点，避免连续发送互相冲突的加速/停车指令。
+            self.stop_line_detect_task() # 14. 终点黄色停车线
         return self.error_flag != 1
 
     def img_find_current_x(self):

@@ -233,6 +233,30 @@ class BikeTaskTests(unittest.TestCase):
         self.assertEqual(bike.task, bike_task.TASK_FINISHED)
         self.assertEqual(bike.ser.writes, [b"slow", b"speed", b"stop"])
 
+    def test_main_delays_stop_line_check_until_frame_after_speedup(self):
+        bike = self.make_bike()
+        bike.error_flag = 0
+        calls = []
+        bike.traffic_light_detect_task = lambda: False
+        bike.img_preprocess = lambda: None
+        bike.img_HoughLines = lambda: None
+        bike.img_HoughLines_filter = lambda: True
+        bike.img_swap_windows = lambda: True
+        bike.img_get_error_x = lambda: None
+        bike.serial_send_x = lambda: None
+        bike.detect_block_task = lambda: None
+        bike.img_dynamic_center_task = lambda: None
+        bike.img_transition_line_task = lambda: None
+        bike.speed_bump_detect_task = lambda: False
+        bike.speed_bump_recovery_task = lambda: calls.append("speedup") or True
+        bike.stop_line_detect_task = lambda: calls.append("stop") or True
+        fake_cap = SimpleNamespace(read=lambda: (True, np.zeros((480, 640, 3), dtype=np.uint8)))
+
+        with patch.object(bike_task, "cap", fake_cap):
+            self.assertTrue(bike.main_task())
+
+        self.assertEqual(calls, ["speedup"])
+
     def test_debug_stream_binds_only_to_loopback(self):
         bike = self.make_bike()
         bike.img = None
