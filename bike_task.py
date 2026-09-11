@@ -56,6 +56,10 @@ class Bike_args:
         
         self.green_low = np.array([50,120,220])
         self.green_upper = np.array([80,255,255])
+
+        self.black_low = np.array([0,0,0])
+        self.black_upper = np.array([180,255,30])
+
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
         self.traffic_light_confirm_frames = 2
@@ -73,14 +77,15 @@ class Bike_args:
         self.stop_line1_detect_y = 400
 
         # 下位机数据包；复用关系必须在联调时与控制端确认
-        self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)
-        self.stop_line = struct.pack("!BB", 0xA5, 0x02)
+        self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)  #减速指令
+        self.stop_line = struct.pack("!BB", 0xA5, 0x02)         #停车指令
         self.speedup_data = struct.pack("!BB", 0xA5, 0x04)
         self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05)  # 仅供旧斑马线代码使用
-        self.traffic_light_stop_data = self.stop_line
-        self.traffic_light_start_data = self.speedup_data
-        self.speed_bump_slowdown_data = self.block_avoid_data
-        self.speed_bump_slowdown_seconds = 10.0
+
+        self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
+        self.traffic_light_start_data = self.speedup_data      #看到绿灯后启动（启动=加速？）
+        self.speed_bump_slowdown_data = self.block_avoid_data  #看到锥桶减速
+        self.speed_bump_slowdown_seconds = 10.0                #减速持续时间
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
@@ -1249,6 +1254,7 @@ class Bike_class:
             )
             block_nonzerox = np.array(blue_mask.nonzero()[1])
             if block_nonzerox.size == 0:
+                print("锥桶检测区域无蓝色像素")
                 return False
 
             block_meanx = np.int32(np.mean(block_nonzerox))
@@ -1263,6 +1269,7 @@ class Bike_class:
                 if height >= self.bike_args.block_h_upper and width >= 13:
                     block_list.append((x, y, width, height))
             if len(block_list) != 1:
+                print(f"锥桶轮廓数量异常: {len(block_list)}")
                 return False
 
             # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
