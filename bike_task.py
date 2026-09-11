@@ -1618,3 +1618,16 @@ if __name__ == "__main__":
     bike = Bike_class()
     while True:
         bike.main_task()
+
+
+
+#if __name__ == "__main__":
+#    bike = Bike_class()
+#    bike.start_debug_stream(8000)
+#    try:
+#        while True:
+#            bike.main_task()
+#            bike.update_debug_stream()
+#    finally:
+#        bike.stop_debug_stream()
+
