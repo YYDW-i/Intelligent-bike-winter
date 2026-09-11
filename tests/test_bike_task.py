@@ -5,6 +5,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.request import urlopen
 from unittest.mock import patch
 
 import numpy as np
@@ -301,6 +302,16 @@ class BikeTaskTests(unittest.TestCase):
         self.assertTrue(bike.start_debug_stream(0))
         try:
             self.assertEqual(bike.debug_stream_server.server_address[0], "127.0.0.1")
+            port = bike.debug_stream_server.server_address[1]
+            with urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
+                debug_page = response.read().decode("utf-8")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(
+                    response.headers.get_content_type(),
+                    "text/html",
+                )
+            self.assertIn('canvas id="overlay"', debug_page)
+            self.assertIn('src="/stream.mjpg"', debug_page)
             self.assertTrue(bike.update_debug_stream())
         finally:
             bike.stop_debug_stream()

@@ -5,6 +5,7 @@ import threading
 import time
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -1463,27 +1464,36 @@ class Bike_class:
         return True
 
     def start_debug_stream(self, port=8000):
-        """在本机指定端口启动MJPEG调试服务。"""
+        """在本机启动MJPEG服务，并提供独立的坐标标注调试页面。"""
         if self.debug_stream_server is not None:
             return False
 
         bike = self
+        debug_page_path = Path(__file__).resolve().with_name("debug_overlay.html")
+        try:
+            debug_page = debug_page_path.read_bytes()
+        except OSError as error:
+            print(f"无法读取调试页面 {debug_page_path}: {error}")
+            return False
 
         class DebugStreamHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/":
-                    page = (
-                        b"<html><body><h1>Bike visual debug</h1>"
-                        b'<img src="/stream.mjpg"></body></html>'
-                    )
+                request_path = self.path.partition("?")[0]
+                if request_path in ("/", "/debug_overlay.html"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(page)))
+                    self.send_header("Content-Length", str(len(debug_page)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header(
+                        "Content-Security-Policy",
+                        "default-src 'self'; img-src 'self' data:; "
+                        "style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+                    )
                     self.end_headers()
-                    self.wfile.write(page)
+                    self.wfile.write(debug_page)
                     return
 
-                if self.path != "/stream.mjpg":
+                if request_path != "/stream.mjpg":
                     self.send_error(404)
                     return
 
