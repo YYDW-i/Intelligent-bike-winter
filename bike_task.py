@@ -1629,15 +1629,15 @@ if __name__ == "__main__":
     while True:
         bike.main_task()
 
-
-
-#if __name__ == "__main__":
-#    bike = Bike_class()
-#    bike.start_debug_stream(8000)
-#    try:
-#        while True:
-#            bike.main_task()
-#            bike.update_debug_stream()
-#    finally:
-#        bike.stop_debug_stream()
-
+# ===== 远程可视化调试入口（正式比赛时保持注释） =====
+# 使用时先注释上面的正式入口，再取消下面整段代码的注释。
+# if __name__ == "__main__":
+#     bike = Bike_class()
+#     if not bike.start_debug_stream(8000):
+#         raise RuntimeError("远程视觉调试服务启动失败")
+#     try:
+#         while True:
+#             bike.main_task()
+#             bike.update_debug_stream()
+#     finally:
+#         bike.stop_debug_stream()

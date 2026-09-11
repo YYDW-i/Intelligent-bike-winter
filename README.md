@@ -222,7 +222,7 @@ Hough分类
 | --- | --- |
 | `build_debug_frame()` | 在副本上拼接 `img`、`warp_img`、`edges`，画拟合线和状态。 |
 | `update_debug_stream()` | JPEG 编码并更新流缓存；服务未启动时返回 `False`。 |
-| `start_debug_stream(port=8000)` | 仅绑定 `127.0.0.1`，启动后台 MJPEG。 |
+| `start_debug_stream(port=8000)` | 仅绑定 `127.0.0.1`，提供 `debug_overlay.html` 和后台 MJPEG。 |
 | `stop_debug_stream()` | 停服务、关 socket、回收线程、清缓存。 |
 | `save_debug_frame(file_path)` | 保存当前三联调试图片，不修改算法输入。 |
 
@@ -340,14 +340,25 @@ Hough分类
 
 ## 远程视觉调试（默认关闭）
 
-HTTP 只提供 `GET /` 和 `GET /stream.mjpg`，没有 POST、串口或车辆控制接口；固定绑定远端 `127.0.0.1`。
+HTTP 只提供调试页和只读视频流，没有 POST、串口或车辆控制接口；固定绑定工控机的 `127.0.0.1`，必须通过 SSH 端口转发访问。独立页面文件为 `debug_overlay.html`，正式比赛不需要打开或修改它。
 
-调试时可临时将文件末尾改为：
+调试页包含：
+
+- 相机处理图、鸟瞰图和边缘图三种视图，每种视图都使用独立的 640×480 标注层。
+- 鼠标拖动取点，或直接输入严格整数坐标；坐标范围固定为 x=0～639、y=0～479，不受 Windows 浏览器缩放影响。
+- 直线、方框和贯穿画面的十字参考线；直线显示 Δx、Δy 和长度，方框显示宽高。
+- 20 px 小网格、100 px 主网格、实时光标坐标、颜色、线宽和名称设置。
+- 标注编辑、隐藏、删除、撤销，并可导出/导入 JSON 或复制为 OpenCV 绘图代码。
+
+标注只绘制在 Windows 浏览器的透明画布上，并保存在该浏览器的 `localStorage` 中，不会写入 `self.img`、`self.warp_img`、`self.edges` 或串口控制流程。切换视图时，坐标原点始终是当前 640×480 画面的左上角 `(0, 0)`。
+
+`bike_task.py` 末尾已经保留以下注释代码。调试时先注释正式入口，再取消调试入口的注释：
 
 ```python
 if __name__ == "__main__":
     bike = Bike_class()
-    bike.start_debug_stream(8000)
+    if not bike.start_debug_stream(8000):
+        raise RuntimeError("远程视觉调试服务启动失败")
     try:
         while True:
             bike.main_task()
@@ -356,13 +367,14 @@ if __name__ == "__main__":
         bike.stop_debug_stream()
 ```
 
-`start_debug_stream()` 只启动服务，必须每帧显式调用 `update_debug_stream()`。正式比赛应恢复仓库默认运行段，完全不调用这些函数。
+`start_debug_stream()` 会读取同目录的 `debug_overlay.html`；文件缺失时会打印原因并返回 `False`。它只启动服务，必须每帧显式调用 `update_debug_stream()` 才会持续刷新三联画面。正式比赛应恢复仓库默认运行段，完全不调用这些函数。
 
 ### VS Code Remote SSH
 
 1. 在远端 Ubuntu 启动调试版程序。
 2. 打开 VS Code **Ports/端口** 面板，转发远端 8000。
 3. Windows 浏览器打开面板显示的本地地址，通常是 `http://127.0.0.1:8000/`。
+4. 先选择相机、鸟瞰或边缘视图，再用鼠标取大致位置并在右侧输入框中校正精确坐标。
 
 ### `ssh -L`
 
@@ -370,7 +382,7 @@ if __name__ == "__main__":
 ssh -L 8000:127.0.0.1:8000 用户名@自行车工控机地址
 ```
 
-保持 SSH 会话，Windows 浏览器访问 `http://127.0.0.1:8000/`。
+保持 SSH 会话，Windows 浏览器访问 `http://127.0.0.1:8000/`。页面资源和视频流都通过这条 SSH 隧道传输，不要把服务地址改成 `0.0.0.0`。
 
 彻底关闭：调用 `bike.stop_debug_stream()`，移除临时启动/更新调用，不启动端口转发，且不要改绑 `0.0.0.0`。
 
@@ -400,4 +412,4 @@ python3 -m py_compile bike_task.py
 python3 -m unittest discover -s tests -v
 ```
 
-测试以模拟摄像头/串口运行，不会控制车辆，覆盖任务编号、红停绿行的连续帧状态机、等绿灯时禁止转向、底部重捕获、空边缘失败、Hough 与最终错误解耦、单侧历史拟合、减速10秒后加速、终点停车，以及 MJPEG 只绑定回环地址。模拟测试不能替代真实灯色、0.5 m停车区、减速带姿态、制动距离和协议验证。
+测试以模拟摄像头/串口运行，不会控制车辆，覆盖任务编号、红停绿行的连续帧状态机、等绿灯时禁止转向、底部重捕获、空边缘失败、Hough 与最终错误解耦、单侧历史拟合、减速10秒后加速、终点停车、MJPEG 只绑定回环地址，以及独立调试页路由。模拟测试不能替代真实灯色、0.5 m停车区、减速带姿态、制动距离和协议验证。
