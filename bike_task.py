@@ -85,7 +85,7 @@ class Bike_args:
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
         self.traffic_light_start_data = self.speedup_data      #看到绿灯后启动（启动=加速？）
         self.speed_bump_slowdown_data = self.block_avoid_data  #看到锥桶减速
-        self.speed_bump_slowdown_seconds = 10.0                #减速持续时间
+        self.speed_bump_slowdown_seconds = 10.0               #减速持续时间（默认10s后加速）
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
@@ -102,6 +102,9 @@ class Bike_class:
         self.M_inverse_list = None
         self.get_warp_M()
         self.ser = serial.Serial("/dev/ttyUSB0", 115200, timeout=0)
+
+        self.detect_stop_line_flag = 0  #是否检测到停车线（1是0否）
+        self.detect_stop_line_time = 5  #从检测到停车线到发出停止信号所用的时间
 
         # 巡线状态与拟合结果
         self.state = State.center
@@ -1640,13 +1643,18 @@ class Bike_class:
         if self.stop_line_times >= 1:
             self.stop_line_times = 0
             if self.img_yellow_line_detect():
-                print("检测到终点停车线，开始停车")
-                self.ser.write(self.bike_args.stop_line)
-                self.ser.flushOutput()
-                # 进入完赛状态，防止后续帧重复发送停车和转向指令。
-                self.task = TASK_FINISHED
-                print(f"当前任务: {self.task}")
-                return True
+                print("检测到终点停车线，预备停车")
+                self.detect_stop_line_flag = 1
+                detect_stop_line_current_time = time.monotonic()
+
+            
+        if self.detect_stop_line_flag == 1 and time.monotonic() - detect_stop_line_current_time >= self.detect_stop_line_time:
+            self.ser.write(self.bike_args.stop_line)
+            self.ser.flushOutput()
+            # 进入完赛状态，防止后续帧重复发送停车和转向指令。
+            self.task = TASK_FINISHED
+            print(f"当前任务: {self.task}")
+            return True
         return False
 
 if __name__ == "__main__":
