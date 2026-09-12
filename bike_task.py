@@ -1380,6 +1380,13 @@ class Bike_class:
                 self.bike_args.yellow_low,
                 self.bike_args.yellow_upper,
             )
+
+            black_mask = cv2.inRange(
+                stop_line_hsv_img,
+                self.bike_args.black_low,
+                self.bike_args.black_upper,
+            )
+
             yellow_lines = cv2.HoughLinesP(
                 yellow_mask,
                 1,
@@ -1388,7 +1395,18 @@ class Bike_class:
                 115,
                 10,
             )
-            return yellow_lines is not None and len(yellow_lines) >= 1
+
+            black_lines = cv2.HoughLinesP(
+                black_mask,
+                1,
+                np.pi / 180,
+                140,
+                115,
+                10,
+            )
+
+            return (yellow_lines is not None and len(yellow_lines) >= 1) or (black_lines is not None and len(black_lines) >= 1)
+        
         except Exception as e:
             print(
                 f"img_yellow_line_detect异常: {e}; state={self.state}, "
