@@ -1408,7 +1408,7 @@ class Bike_class:
                 10,
             )
 
-            return (yellow_lines is not None and len(yellow_lines) >= 1) or (black_lines is not None and len(black_lines) >= 1)
+            return (yellow_lines is not None and len(yellow_lines) >= 1) or (self.task == TASK_SPEED_BUMP and black_lines is not None and len(black_lines) >= 1)
         
         except Exception as e:
             print(
