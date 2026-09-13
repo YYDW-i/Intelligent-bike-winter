@@ -43,9 +43,10 @@ class Bike_args:
 
     def __init__(self):
         # 颜色阈值（OpenCV HSV）
-        self.blue_low = np.array([90, 120, 200])
+        # 阴影之下亮度阈值可以放宽
+        self.blue_low = np.array([90, 120, 80])
         self.blue_upper = np.array([125, 255, 255])
-        self.yellow_low = np.array([20, 90, 144])
+        self.yellow_low = np.array([20, 90, 100])
         self.yellow_upper = np.array([35, 255, 255])
 
         self.red_low1 = np.array([0,200,220])
@@ -278,11 +279,34 @@ class Bike_class:
             return
 
         # OpenCV的8位LAB通道范围为0～255；L通道乘0.9以压低亮度。
-        lab_img = cv2.cvtColor(self.img, cv2.COLOR_BGR2LAB)
-        lab_img[:, :, 0] = lab_img[:, :, 0] * 0.9
-        self.img = cv2.cvtColor(lab_img, cv2.COLOR_LAB2BGR)
-        self.img = cv2.medianBlur(self.img, 9)
-        self.warp_img = cv2.warpPerspective(self.img, self.M, self.img_size)
+        # 不修改 self.img，保留原图给红绿灯、锥桶、黄线检测
+        lane_img = self.img.copy()
+
+        # 1. 转 LAB
+        lab = cv2.cvtColor(lane_img, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+
+        # 2. 对亮度做局部均衡
+        # 阴影区域被提亮，太阳区域不会被无限放大
+        clahe = cv2.createCLAHE(
+            clipLimit=2.0,
+            tileGridSize=(8, 8)
+        )
+        l = clahe.apply(l)
+
+        lab = cv2.merge((l, a, b))
+        lane_img = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+        # 3. 不建议一上来 medianBlur 9，先降到5
+        lane_img = cv2.medianBlur(lane_img, 5)
+
+        # 4. 透视变换
+        self.warp_img = cv2.warpPerspective(
+            lane_img,
+            self.M,
+            self.img_size
+        )
+
 
         # 反转蓝色掩膜后，白色表示允许保留的非锥桶区域。
         warp_img_hsv = cv2.cvtColor(self.warp_img, cv2.COLOR_BGR2HSV)
@@ -295,7 +319,23 @@ class Bike_class:
         kernel = np.ones((3, 3), np.uint8)
         blue_mask_white = cv2.erode(blue_mask_white, kernel, iterations=1)
 
-        edges = cv2.Canny(self.warp_img, 50, 40, apertureSize=3)
+        gray = cv2.cvtColor(
+            self.warp_img,
+            cv2.COLOR_BGR2GRAY
+        )
+
+        median = np.median(gray)
+
+        low = int(max(10, 0.66 * median))
+        high = int(min(255, 1.33 * median))
+
+        edges = cv2.Canny(
+            gray,
+            low,
+            high,
+            apertureSize=3
+        )
+
         edges = cv2.bitwise_and(edges, edges, mask=blue_mask_white)
         edges = cv2.dilate(edges, kernel, iterations=2)
 
@@ -306,8 +346,10 @@ class Bike_class:
 
     def img_HoughLines(self):
         """检测近竖直直线，记录各直线在self.y处的x坐标。"""
-        self.line_points_x.clear()
-        lines = cv2.HoughLines(self.edges, 1, np.pi / 180, threshold=200)
+        self.line_points_x.clear() 
+
+        #累加器阈值。某条极坐标直线至少获得 200 个边缘点投票，才会被接受
+        lines = cv2.HoughLines(self.edges, 1, np.pi / 180, threshold=140) 
         if lines is not None:
             for line in lines:
                 # rho为原点到直线的距离，theta为直线法线与x轴的夹角。
@@ -1395,9 +1437,9 @@ class Bike_class:
                 yellow_mask,
                 1,
                 np.pi / 180,
-                140,
-                115,
-                10,
+                140,    #累加器阈值。某条候选直线至少获得 140 个投票，才会被接受
+                115,    #最小线段长度。短于 115 像素的线段会被丢弃
+                10,     #同一线段上允许的最大断裂间隔。如果两个点在同一直线方向上间隔不超过 10 像素，可以合并为同一条线段
             )
 
             black_lines = cv2.HoughLinesP(
