@@ -104,6 +104,7 @@ class Bike_class:
         self.ser = serial.Serial("/dev/ttyUSB0", 115200, timeout=0)
 
         self.detect_stop_line_flag = 0  #是否检测到停车线（1是0否）
+        self.detect_stop_line_current_time = 0  #检测到停车线的时间
         self.detect_stop_line_time = 5  #从检测到停车线到发出停止信号所用的时间
 
         # 巡线状态与拟合结果
@@ -1645,10 +1646,10 @@ class Bike_class:
             if self.img_yellow_line_detect():
                 print("检测到终点停车线，预备停车")
                 self.detect_stop_line_flag = 1
-                detect_stop_line_current_time = time.monotonic()
+                self.detect_stop_line_current_time = time.monotonic()
 
             
-        if self.detect_stop_line_flag == 1 and time.monotonic() - detect_stop_line_current_time >= self.detect_stop_line_time:
+        if self.detect_stop_line_flag == 1 and time.monotonic() - self.detect_stop_line_current_time >= self.detect_stop_line_time:
             self.ser.write(self.bike_args.stop_line)
             self.ser.flushOutput()
             # 进入完赛状态，防止后续帧重复发送停车和转向指令。
