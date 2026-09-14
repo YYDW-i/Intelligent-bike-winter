@@ -1649,8 +1649,8 @@ class Bike_class:
     def speed_bump_detect_task(self):
         """检测到减速带后发送减速指令，并开始非阻塞计时。"""
         if self.task == TASK_SPEED_BUMP and self.img_yellow_line_detect():
-            self.ser.write(self.bike_args.speed_bump_slowdown_data)
-            self.ser.flushOutput()
+            ## self.ser.write(self.bike_args.speed_bump_slowdown_data)
+            ## self.ser.flushOutput()
             print("检测到减速带，发送减速指令")
             self.speed_bump_slowdown_start_time = time.monotonic()
             self.task = TASK_SPRINT
