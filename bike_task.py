@@ -79,14 +79,15 @@ class Bike_args:
 
         # 下位机数据包；复用关系必须在联调时与控制端确认
         self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)  #减速指令
-        self.stop_line = struct.pack("!BB", 0xA5, 0x02)         #停车指令
-        self.speedup_data = struct.pack("!BB", 0xA5, 0x04)
-        self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05)  # 仅供旧斑马线代码使用
+        self.stop_line = struct.pack("!BB", 0xA5, 0x05)         #停车指令
+        self.speedup_data = struct.pack("!BB", 0xA5, 0x04)      #加速指令
+        self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05)    # 仅供旧斑马线代码使用
+        self.traffic_light_start_data = struct.pack("!BB", 0xA5, 0x02)      # 仅供旧红绿灯起步使用
 
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
-        self.traffic_light_start_data = self.speedup_data      #看到绿灯后启动（启动=加速？）
-        self.speed_bump_slowdown_data = self.block_avoid_data  #看到锥桶减速
-        self.speed_bump_slowdown_seconds = 10.0               #减速持续时间（默认10s后加速）
+
+        self.speed_bump_slowdown_data = self.block_avoid_data  #看到减速带减速（规则规定不减速）
+        self.speed_bump_slowdown_seconds = 10.0                #看到减速带后持续时间（默认10s后加速）
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
