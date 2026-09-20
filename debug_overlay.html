@@ -17,6 +17,26 @@
       --danger: #ff6b78;
     }
 
+    #logBox{
+
+      height:220px;
+
+      overflow-y:auto;
+
+      background:#111;
+
+      color:#00ff00;
+
+      font-family:monospace;
+
+      font-size:12px;
+
+      padding:10px;
+
+      border-radius:6px;
+
+    }
+
     * { box-sizing: border-box; }
 
     body {
@@ -263,6 +283,21 @@
 
       <aside class="side">
         <section class="card">
+
+          <h2 class="section-title">
+          运行日志
+          </h2>
+
+
+          <div id="logBox">
+
+          暂无日志
+
+          </div>
+
+
+        </section>
+        <section class="card">
           <h2 class="section-title">严格坐标</h2>
           <div class="fields">
             <div class="field"><label for="x1">x1</label><input id="x1" type="number" min="0" max="639" value="100"></div>
@@ -310,6 +345,7 @@
     const typeNames = { line: "直线", rect: "方框", crosshair: "十字线" };
 
     const stream = document.querySelector("#stream");
+    const logBox =document.querySelector("#logBox");
     const stage = document.querySelector("#stage");
     const canvas = document.querySelector("#overlay");
     const context = canvas.getContext("2d");
@@ -851,6 +887,44 @@
 
     setTool(activeTool);
     setView(currentView());
+    async function updateLogs(){
+
+        try{
+
+            const response =
+            await fetch("/logs");
+
+
+            const logs =
+            await response.json();
+
+
+            logBox.innerHTML =
+            logs.map(
+                item =>
+                `${item.time} ${item.message}`
+            )
+            .join("<br>");
+
+
+            logBox.scrollTop =
+            logBox.scrollHeight;
+
+
+        }
+        catch(error){
+
+            logBox.innerHTML =
+            "日志连接失败";
+
+        }
+
+    }
+
+    setInterval(
+        updateLogs,
+        500
+    );
   </script>
 </body>
 </html>

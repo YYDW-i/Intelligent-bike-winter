@@ -15,9 +15,26 @@ from sklearn.cluster import KMeans
 import json
 from urllib.parse import parse_qs
 
+from collections import deque
+
 
 cap = cv2.VideoCapture(0)
 
+debug_logs = deque(maxlen=200)
+
+def debug_print(message):
+    """
+    同时输出到终端和网页日志
+    """
+
+    print(message)
+
+    debug_logs.append(
+        {
+            "time": time.strftime("%H:%M:%S"),
+            "message": str(message)
+        }
+    )
 
 class State(Enum):
     left = 1
@@ -227,7 +244,7 @@ class Bike_class:
             else None
         )
         if self.img_left_small is None or self.img_right_small is None:
-            print("箭头模板图片缺失，历史箭头识别函数将保持停用")
+            debug_print("箭头模板图片缺失，历史箭头识别函数将保持停用")
 
     def get_warp_M(self):
         """计算原图到鸟瞰图的透视矩阵及其逆矩阵。"""
@@ -563,11 +580,11 @@ class Bike_class:
 
             self.error_flag = 0 if tracing_available else 1
             if not tracing_available:
-                print(f"滑动窗口无可用拟合结果: state={self.state}, task={self.task}")
+                debug_print(f"滑动窗口无可用拟合结果: state={self.state}, task={self.task}")
             return tracing_available
         except Exception as e:
             self.error_flag = 1
-            print(
+            debug_print(
                 f"img_swap_windows异常: {e}; state={self.state}, "
                 f"task={self.task}, error_flag={self.error_flag}, "
                 f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -599,7 +616,7 @@ class Bike_class:
                         + shifted_left_fit[2]
                     )
                     self.bottom_dis = 320 - bottomx
-                    print("左侧或者左线向中线过渡")
+                    debug_print("左侧或者左线向中线过渡")
                 elif self.state in (State.right, State.right_to_center):
                     shifted_right_fit = np.copy(self.right_fit)
                     shifted_right_fit[2] -= (
@@ -621,7 +638,7 @@ class Bike_class:
                         + shifted_right_fit[2]
                     )
                     self.bottom_dis = bottomx - 320
-                    print("右侧或者右线向中线过渡")
+                    debug_print("右侧或者右线向中线过渡")
                 else:
                     # 正常巡线取左右拟合曲线的中间轨迹。
                     mid_fit = (self.left_fit + self.right_fit) / 2
@@ -635,7 +652,7 @@ class Bike_class:
                         + mid_fit[1] * self.y1
                         + mid_fit[2]
                     )
-                    print("正常模式")
+                    debug_print("正常模式")
 
                 self.catch_point_source = self.point_reverse_perspective(
                     (self.x_mean, self.y)
@@ -649,7 +666,7 @@ class Bike_class:
                     self.error_x_save_list.append(self.x_error)
             except Exception as e:
                 self.error_flag = 1
-                print(
+                debug_print(
                     f"img_get_error_x异常: {e}; state={self.state}, "
                     f"task={self.task}, error_flag={self.error_flag}, "
                     f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -681,7 +698,7 @@ class Bike_class:
                 self.dynamic_shift_x = 0
                 self.skip_frame_times = 0
                 self.side_rest_start_flag = 1
-                print("避障侧边线跟随结束，进入短暂保持阶段")
+                debug_print("避障侧边线跟随结束，进入短暂保持阶段")
 
         # 保持50帧后开始向中线过渡。图像y向下增大，y=370表示更近处。
         if self.side_rest_start_flag == 1:
@@ -694,7 +711,7 @@ class Bike_class:
                     self.state = State.left_to_center
                 elif self.state == State.right:
                     self.state = State.right_to_center
-                print(f"保持结束，开始回到中线: state={self.state}")
+                debug_print(f"保持结束，开始回到中线: state={self.state}")
                 self.y = 270
 
         if self.state in (State.left_to_center, State.right_to_center):
@@ -734,11 +751,11 @@ class Bike_class:
                 self.dynamic_shift_x = 0
                 self.skip_block_nums += 1
                 self.skip_frame_times = 0
-                print("锥桶避障完成，恢复双线中间巡线")
+                debug_print("锥桶避障完成，恢复双线中间巡线")
 
                 if self.skip_block_nums == 1:
                     self.task = TASK_SPEED_BUMP
-                    print(f"self.task:{self.task}")
+                    debug_print(f"self.task:{self.task}")
 
 
     
@@ -785,10 +802,10 @@ class Bike_class:
         self.followlanes_only = 1
         self.dynamic_shift_x = 0
         self.skip_frame_times = 0
-        print("旧赛制变道完成，恢复双线中间巡线")
+        debug_print("旧赛制变道完成，恢复双线中间巡线")
         if self.task == 4:
             self.task = 5
-            print(f"旧赛制任务: {self.task}")
+            debug_print(f"旧赛制任务: {self.task}")
 
     # ===== 当前正式巡线控制 =====
     def img_dynamic_center_task(self):
@@ -848,7 +865,7 @@ class Bike_class:
                 self.dynamic_center_x = 320
 
         except Exception as e:
-            print(
+            debug_print(
                 f"img_dynamic_center_task异常: {e}; state={self.state}, "
                 f"task={self.task}, error_flag={self.error_flag}, "
                 f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -887,7 +904,7 @@ class Bike_class:
         self.x_error_last = self.x_error1
 
         # 转向协议：[帧头0xA5][指令0x00][16位有符号值高字节][低字节]。
-        print("x_error1:", self.x_error1)
+        debug_print("x_error1:", self.x_error1)
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
@@ -965,7 +982,7 @@ class Bike_class:
                 cv2.TM_SQDIFF_NORMED,
             )
             min_value_right, _, _, _ = cv2.minMaxLoc(results_right)
-            print(
+            debug_print(
                 f"箭头模板差异: left={min_value_left}, "
                 f"right={min_value_right}"
             )
@@ -983,7 +1000,7 @@ class Bike_class:
                     if self.catch_arrow_time >= 2:
                         self.catch_arrow_time = 0
                         self.change_index = 1
-                        print(f"旧赛制变道方向: {self.change_road_direction}")
+                        debug_print(f"旧赛制变道方向: {self.change_road_direction}")
                 else:
                     self.last_change_road_direction = self.change_road_direction
                     self.catch_arrow_time = 0
@@ -1008,7 +1025,7 @@ class Bike_class:
                     - self.bike_args.shifted_x
                 )
                 self.to_center_x = self.shift_to_center_x + self.bike_args.shifted_x
-                print(f"旧赛制开始变道: state={self.state}, task={self.task}")
+                debug_print(f"旧赛制开始变道: state={self.state}, task={self.task}")
 
         if self.task == 3:
             if self.skip_frame_times >= (60 / 1.1):
@@ -1021,7 +1038,7 @@ class Bike_class:
                 elif self.state == State.left:
                     self.state = State.right_to_center
                     self.dynamic_center_x = self.leftx_mean - self.to_center_x + 20
-                print(f"旧赛制准备回中: state={self.state}, task={self.task}")
+                debug_print(f"旧赛制准备回中: state={self.state}, task={self.task}")
 
         if self.task == 7 and self.state in (State.right, State.left):
             if abs(self.x_error) <= self.near_dis:
@@ -1031,7 +1048,7 @@ class Bike_class:
                     self.state = State.left_to_center
                 # 放大偏移量，加快旧赛制的回中过程。
                 self.shift_to_center_x = int(self.shift_to_center_x * 1.8)
-                print(f"旧赛制触发回中: state={self.state}")
+                debug_print(f"旧赛制触发回中: state={self.state}")
 
     def crosswalk_detect_task(self):
         """旧赛制Task 1：用白色条纹的底部对齐或面积占比识别斑马线。"""
@@ -1095,7 +1112,7 @@ class Bike_class:
                     self.crossroad_detect_downy - self.crossroad_detect_upy
                 ) * (detect_right - detect_left)
                 area_ratio = total_area / roi_area
-                print(f"旧赛制斑马线面积占比: {area_ratio}")
+                debug_print(f"旧赛制斑马线面积占比: {area_ratio}")
                 road_sign = int(area_ratio >= self.road_detect_ratio)
 
             if road_sign == self.last_crossroad_sign and road_sign == 1:
@@ -1108,13 +1125,13 @@ class Bike_class:
                     self.last_crossroad_sign = 0
                     self.crossroad_mission_complete = 1
                     self.task = 2
-                    print("旧赛制斑马线确认完成")
+                    debug_print("旧赛制斑马线确认完成")
                     return True
             else:
                 self.last_crossroad_sign = road_sign
                 self.catch_crossroad_time = 0
         except Exception as e:
-            print(
+            debug_print(
                 f"crosswalk_detect_task异常: {e}; state={self.state}, "
                 f"task={self.task}, error_flag={self.error_flag}, "
                 f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -1169,7 +1186,7 @@ class Bike_class:
                 return TRAFFIC_LIGHT_RED
             return TRAFFIC_LIGHT_GREEN
         except Exception as e:
-            print(f"img_traffic_light_detect异常: {e}; task={self.task}")
+            debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
             return TRAFFIC_LIGHT_NONE
 
     def traffic_light_detect_task(self):
@@ -1200,21 +1217,21 @@ class Bike_class:
             self.ser.write(self.bike_args.traffic_light_stop_data)
             self.ser.flushOutput()
             self.waiting_for_green = True
-            print("连续检测到红灯，发送停车指令")
+            debug_print("连续检测到红灯，发送停车指令")
         else:
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.ser.flushOutput()
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
-            print("连续检测到绿灯，发送启动指令")
-        print(f"当前任务: {self.task}")
+            debug_print("连续检测到绿灯，发送启动指令")
+        debug_print(f"当前任务: {self.task}")
         return True
 
     def main_task(self):
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
         if not ret or self.img is None:
-            print("摄像头获取图像帧失败")
+            debug_print("摄像头获取图像帧失败")
             return False
 
         # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
@@ -1230,7 +1247,7 @@ class Bike_class:
             self.img_swap_windows()
         else:
             self.error_flag = 1
-            print(f"粗定位与重捕获均失败: state={self.state}, task={self.task}")
+            debug_print(f"粗定位与重捕获均失败: state={self.state}, task={self.task}")
 
         self.img_get_error_x()
         self.serial_send_x()
@@ -1317,7 +1334,7 @@ class Bike_class:
             )
             block_nonzerox = np.array(blue_mask.nonzero()[1])
             if block_nonzerox.size == 0:
-                print("锥桶检测区域无蓝色像素")
+                debug_print("锥桶检测区域无蓝色像素")
                 return False
 
             block_meanx = np.int32(np.mean(block_nonzerox))
@@ -1332,7 +1349,7 @@ class Bike_class:
                 if height >= self.bike_args.block_h_upper and width >= 13:
                     block_list.append((x, y, width, height))
             if len(block_list) != 1:
-                print(f"锥桶轮廓数量异常: {len(block_list)}")
+                debug_print(f"锥桶轮廓数量异常: {len(block_list)}")
                 return False
 
             # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
@@ -1366,17 +1383,17 @@ class Bike_class:
             if self.skip_block_nums == 0:
                 self.ser.write(self.bike_args.block_avoid_data)
                 self.ser.flushOutput()
-                print("检测到锥桶，发送减速指令")
+                debug_print("检测到锥桶，发送减速指令")
 
             self.state = State.right if block_state == State.left else State.left
-            print(f"进入锥桶避障巡线状态: {self.state}")
+            debug_print(f"进入锥桶避障巡线状态: {self.state}")
             self.catch_block_times = 0
             self.followlanes_only = 0
             self.last_block_state = State.center
             self.block_detect_times = 0
             return True
         except Exception as e:
-            print(
+            debug_print(
                 f"detect_block_task异常: {e}; state={self.state}, "
                 f"task={self.task}, error_flag={self.error_flag}, "
                 f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -1391,7 +1408,7 @@ class Bike_class:
 
         whether_done_data = self.ser.read(5)
         if len(whether_done_data) != 5:
-            print(
+            debug_print(
                 "get_back_center_flag串口短读: "
                 f"expected=5, actual={len(whether_done_data)}"
             )
@@ -1471,7 +1488,7 @@ class Bike_class:
             return (yellow_lines is not None and len(yellow_lines) >= 1) or (self.task == TASK_SPEED_BUMP and black_lines is not None and len(black_lines) >= 1)
         
         except Exception as e:
-            print(
+            debug_print(
                 f"img_yellow_line_detect异常: {e}; state={self.state}, "
                 f"task={self.task}, error_flag={self.error_flag}, "
                 f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
@@ -1614,7 +1631,7 @@ class Bike_class:
         try:
             debug_page = debug_page_path.read_bytes()
         except OSError as error:
-            print(f"无法读取调试页面 {debug_page_path}: {error}")
+            debug_print(f"无法读取调试页面 {debug_page_path}: {error}")
             return False
 
         class DebugStreamHandler(BaseHTTPRequestHandler):
@@ -1663,6 +1680,37 @@ class Bike_class:
 
                     return
 
+                if request_path == "/logs":
+
+                    body = json.dumps(
+                        list(debug_logs),
+                        ensure_ascii=False
+                    ).encode("utf-8")
+
+
+                    self.send_response(200)
+
+                    self.send_header(
+                        "Content-Type",
+                        "application/json;charset=utf-8"
+                    )
+
+                    self.send_header(
+                        "Content-Length",
+                        str(len(body))
+                    )
+
+                    self.send_header(
+                        "Cache-Control",
+                        "no-store"
+                    )
+
+                    self.end_headers()
+
+                    self.wfile.write(body)
+
+                    return
+
                 if request_path != "/stream.mjpg":
                     self.send_error(404)
                     return
@@ -1702,12 +1750,12 @@ class Bike_class:
                 daemon=True,
             )
             self.debug_stream_thread.start()
-            print(f"远程视觉调试已启动: http://127.0.0.1:{port}")
+            debug_print(f"远程视觉调试已启动: http://127.0.0.1:{port}")
             return True
         except Exception as e:
             self.debug_stream_server = None
             self.debug_stream_thread = None
-            print(f"start_debug_stream异常: {e}")
+            debug_print(f"start_debug_stream异常: {e}")
             return False
 
     def stop_debug_stream(self):
@@ -1724,7 +1772,7 @@ class Bike_class:
             thread.join(timeout=1)
         with self.debug_stream_lock:
             self.debug_stream_frame = None
-        print("远程视觉调试已关闭")
+        debug_print("远程视觉调试已关闭")
         return True
 
     def save_debug_frame(self, file_path):
@@ -1737,11 +1785,11 @@ class Bike_class:
         if self.task == TASK_SPEED_BUMP and self.img_yellow_line_detect():
             ## self.ser.write(self.bike_args.speed_bump_slowdown_data)
             ## self.ser.flushOutput()
-            print("检测到减速带，发送减速指令")
+            debug_print("检测到减速带，发送减速指令")
             self.speed_bump_slowdown_start_time = time.monotonic()
             self.task = TASK_SPRINT
             self.wait_speed_bump_clear_flag = 1
-            print(f"self.task:{self.task}")
+            debug_print(f"self.task:{self.task}")
             return True
         return False
 
@@ -1764,10 +1812,10 @@ class Bike_class:
 
         self.ser.write(self.bike_args.speedup_data)
         self.ser.flushOutput()
-        print(f"减速等待{self.bike_args.speed_bump_slowdown_seconds:g}秒结束，发送加速指令")
+        debug_print(f"减速等待{self.bike_args.speed_bump_slowdown_seconds:g}秒结束，发送加速指令")
         self.speed_bump_slowdown_start_time = None
         self.task = TASK_STOP_LINE
-        print(f"self.task:{self.task}")
+        debug_print(f"self.task:{self.task}")
         return True
 
     def stop_line_detect_task(self):
@@ -1785,7 +1833,7 @@ class Bike_class:
         if self.stop_line_times >= 1:
             self.stop_line_times = 0
             if self.img_yellow_line_detect():
-                print("检测到终点停车线，预备停车")
+                debug_print("检测到终点停车线，预备停车")
                 self.detect_stop_line_flag = 1
                 self.detect_stop_line_current_time = time.monotonic()
 
@@ -1795,7 +1843,7 @@ class Bike_class:
             self.ser.flushOutput()
             # 进入完赛状态，防止后续帧重复发送停车和转向指令。
             self.task = TASK_FINISHED
-            print(f"当前任务: {self.task}")
+            debug_print(f"当前任务: {self.task}")
             return True
         return False
 
