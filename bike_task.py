@@ -17,24 +17,45 @@ from urllib.parse import parse_qs
 
 from collections import deque
 
+import os
+
+os.makedirs("logs", exist_ok=True)
+
+LOG_FILE = (
+    "logs/debug_" +
+    time.strftime("%Y%m%d_%H%M%S") +
+    ".log"
+)
+
 
 cap = cv2.VideoCapture(0)
 
 debug_logs = deque(maxlen=200)
 
 def debug_print(message):
-    """
-    同时输出到终端和网页日志
-    """
 
-    print(message)
+    current_time = time.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
 
+    log_message = f"[{current_time}] {message}"
+
+    # 1. 终端输出
+    print(log_message)
+
+
+    # 2. 保存网页调试日志
     debug_logs.append(
         {
-            "time": time.strftime("%H:%M:%S"),
+            "time": current_time,
             "message": str(message)
         }
     )
+
+
+    # 3. 保存本地文件
+    with open(LOG_FILE,"a",encoding="utf-8") as f:
+        f.write(log_message+"\n")
 
 class State(Enum):
     left = 1
@@ -915,7 +936,7 @@ class Bike_class:
         self.x_error_last = self.x_error1
 
         # 转向协议：[帧头0xA5][指令0x00][16位有符号值高字节][低字节]。
-        debug_print(f"x_error1: {self.x_error1}")
+        # debug_print(f"x_error1: {self.x_error1}")
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
