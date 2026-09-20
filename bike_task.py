@@ -159,6 +159,9 @@ class Bike_class:
         # 红绿灯与黄色横线状态
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
         self.catch_traffic_light_time = 0
+
+        self.wait_green_time = -1
+
         self.stop_line_times = 0
         self.wait_speed_bump_clear_flag = 0
         self.speed_bump_slowdown_start_time = None
@@ -904,7 +907,7 @@ class Bike_class:
         self.x_error_last = self.x_error1
 
         # 转向协议：[帧头0xA5][指令0x00][16位有符号值高字节][低字节]。
-        debug_print("x_error1:", self.x_error1)
+        debug_print(f"x_error1: {self.x_error1}")
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
@@ -1208,8 +1211,14 @@ class Bike_class:
             self.last_traffic_light_sign = traffic_light_sign
             self.catch_traffic_light_time = 0
 
-        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
+        elif (self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
+            self.ser.write(self.bike_args.traffic_light_start_data)
+            self.ser.flushOutput()
+            self.waiting_for_green = False
+            self.task = TASK_OBSTACLE
+            debug_print("连续检测到绿灯，发送启动指令")
 
         self.catch_traffic_light_time = 0
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
@@ -1217,13 +1226,11 @@ class Bike_class:
             self.ser.write(self.bike_args.traffic_light_stop_data)
             self.ser.flushOutput()
             self.waiting_for_green = True
+
+            self.wait_green_time = time.monotonic()
+
             debug_print("连续检测到红灯，发送停车指令")
-        else:
-            self.ser.write(self.bike_args.traffic_light_start_data)
-            self.ser.flushOutput()
-            self.waiting_for_green = False
-            self.task = TASK_OBSTACLE
-            debug_print("连续检测到绿灯，发送启动指令")
+        
         debug_print(f"当前任务: {self.task}")
         return True
 
