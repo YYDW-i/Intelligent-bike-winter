@@ -251,22 +251,30 @@ class Bike_class:
 
     def get_warp_M(self):
         """计算原图到鸟瞰图的透视矩阵及其逆矩阵。"""
-        objdx = 200
-        objdy = 230
-        imgdx = 220
-        imgdy = 250
-        list_pst = [[172, 330], [461, 330], [75, 475], [546, 475]]
-        pts1 = np.float32(list_pst)
-        pts2 = np.float32(
-            [
-                [imgdx, imgdy],
-                [imgdx + objdx, imgdy],
-                [imgdx, imgdy + objdy],
-                [imgdx + objdx, imgdy + objdy],
-            ]
+    #    objdx = 200
+    #    objdy = 230
+    #    imgdx = 220
+    #    imgdy = 250
+    #    list_pst = [[172, 330], [461, 330], [75, 475], [546, 475]]
+    #    pts1 = np.float32(list_pst)
+    #    pts2 = np.float32(
+    #        [
+    #            [imgdx, imgdy],
+    #            [imgdx + objdx, imgdy],
+    #            [imgdx, imgdy + objdy],
+    #            [imgdx + objdx, imgdy + objdy],
+    #        ]
+    #    )
+    #    self.M = cv2.getPerspectiveTransform(pts1, pts2)
+    #    self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
+        self.M=np.load(
+            "perspective_M.npy"
         )
-        self.M = cv2.getPerspectiveTransform(pts1, pts2)
-        self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
+
+
+        self.M_inverse=np.linalg.inv(
+            self.M
+        )
         self.M_inverse_list = self.M_inverse.flatten()
 
     def point_reverse_perspective(self, point):
@@ -1781,6 +1789,30 @@ class Bike_class:
             self.debug_stream_frame = None
         debug_print("远程视觉调试已关闭")
         return True
+
+    def set_perspective(points):
+
+        pts1=np.float32(points)
+
+
+        pts2=np.float32([
+            [220,250],
+            [420,250],
+            [220,480],
+            [420,480]
+        ])
+
+
+        M=cv2.getPerspectiveTransform(
+            pts1,
+            pts2
+        )
+
+
+        np.save(
+            "perspective_M.npy",
+            M
+        )
 
     def save_debug_frame(self, file_path):
         """把当前三栏调试画面保存到指定路径。"""

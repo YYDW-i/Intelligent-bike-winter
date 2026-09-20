@@ -250,8 +250,11 @@
           <button type="button" class="tool active" data-tool="line">直线</button>
           <button type="button" class="tool" data-tool="rect">方框</button>
           <button type="button" class="tool" data-tool="crosshair">十字线</button>
+          <button type="button" class="tool" data-tool="perspective">透视标定</button>
           <button type="button" id="gridToggle" class="active">坐标网格</button>
           <button type="button" id="cursorToggle" class="active">光标十字</button>
+          <button id="savePerspective">生成透视矩阵</button>
+          <button id="clearPerspective">清空四点</button>
         </div>
 
         <div class="stage-wrap">
@@ -380,6 +383,7 @@
     let dragCurrent = null;
     let editingId = null;
     let annotations = loadAnnotations();
+    let perspectivePoints=[];
 
     function clampInteger(value, min, max) {
       const number = Number.parseInt(value, 10);
@@ -580,6 +584,37 @@
         context.stroke();
         context.restore();
       }
+      perspectivePoints.forEach(
+        (point,index)=>{
+
+
+        context.beginPath();
+
+        context.arc(
+        point[0],
+        point[1],
+        8,
+        0,
+        Math.PI*2
+        );
+
+
+        context.strokeStyle="red";
+
+        context.stroke();
+
+
+        context.fillStyle="yellow";
+
+        context.fillText(
+        "P"+(index+1),
+        point[0]+10,
+        point[1]
+        );
+
+
+        }
+      );
     }
 
     function renderList() {
@@ -631,6 +666,9 @@
 
     function setTool(tool) {
       activeTool = tool;
+      if(tool==="perspective"){
+        perspectivePoints=[];
+      }
       document.querySelectorAll(".tool").forEach((button) => {
         button.classList.toggle("active", button.dataset.tool === tool);
       });
@@ -797,6 +835,15 @@
       event.currentTarget.classList.toggle("active", showCursor);
       draw();
     });
+
+    document.querySelector("#clearPerspective")
+      .onclick=function(){
+
+          perspectivePoints=[];
+
+          draw();
+
+      }
     document.querySelector("#undo").addEventListener("click", () => {
       for (let index = annotations.length - 1; index >= 0; index -= 1) {
         if (annotations[index].view === currentView()) {
@@ -816,6 +863,51 @@
       renderList();
       draw();
     });
+
+    document.querySelector("#savePerspective").addEventListener("click",async()=>{
+
+      if(perspectivePoints.length!==4){
+
+      alert("请先点击4个点");
+
+      return;
+
+      }
+
+
+      const response =
+      await fetch(
+      "/set_perspective",
+      {
+      method:"POST",
+      headers:{
+      "Content-Type":"application/json"
+      },
+
+      body:JSON.stringify({
+
+      points:perspectivePoints
+
+      })
+
+      });
+
+
+      if(response.ok){
+
+      alert("透视矩阵生成成功");
+
+      }
+
+      else{
+
+      alert("生成失败");
+
+      }
+
+
+      }
+    );
 
     const copyButton = document.querySelector("#copyOpenCv");
     copyButton.addEventListener("click", copyOpenCvCode);
@@ -842,6 +934,25 @@
       fields.y1.value = dragStart.y;
       fields.x2.value = dragStart.x;
       fields.y2.value = dragStart.y;
+      if(activeTool==="perspective"){
+
+          if(perspectivePoints.length<4){
+
+              perspectivePoints.push([
+                  dragStart.x,
+                  dragStart.y
+              ]);
+
+              console.log(
+                perspectivePoints
+              );
+
+          }
+
+          draw();
+
+          return;
+      }
       draw();
     });
     canvas.addEventListener("pointermove", (event) => {
@@ -893,7 +1004,6 @@
 
             const response =
             await fetch("/logs");
-
 
             const logs =
             await response.json();
