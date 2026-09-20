@@ -413,3 +413,18 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试以模拟摄像头/串口运行，不会控制车辆，覆盖任务编号、红停绿行的连续帧状态机、等绿灯时禁止转向、底部重捕获、空边缘失败、Hough 与最终错误解耦、单侧历史拟合、减速10秒后加速、终点停车、MJPEG 只绑定回环地址，以及独立调试页路由。模拟测试不能替代真实灯色、0.5 m停车区、减速带姿态、制动距离和协议验证。
+
+
+## 屏幕调试画线
+
+| 所在函数 | 绘制对象 | 绘制类型 | OpenCV BGR | 实际颜色 | 画在哪 | 作用 |
+|---|---|---|---:|---|---|---|
+| `img_HoughLines_filter()` | 左侧 Hough 候选点 | **实心圆** `cv2.circle` | `(255,255,255)` | 白色 | `self.warp_img` | 标记左侧被筛选出的 Hough 直线在 `self.y` 高度处的位置 |
+| `img_HoughLines_filter()` | 右侧 Hough 候选点 | **实心圆** `cv2.circle` | `(255,255,255)` | 白色 | `self.warp_img` | 标记右侧 Hough 候选位置 |
+| `img_HoughLines_filter()` | `leftx_mean` | **竖直直线** `cv2.line` | `(255,0,0)` | 蓝色 | `self.warp_img` | 表示左侧 Hough 粗定位平均位置 |
+| `img_HoughLines_filter()` | `rightx_mean` | **竖直直线** `cv2.line` | `(255,0,0)` | 蓝色 | `self.warp_img` | 表示右侧 Hough 粗定位平均位置 |
+| `build_debug_frame()` | `left_fit` | **二次拟合曲线** `cv2.polylines` | `(255,0,0)` | 蓝色 | `warp_debug` | 显示最终左车道拟合曲线 |
+| `build_debug_frame()` | `right_fit` | **二次拟合曲线** `cv2.polylines` | `(0,255,255)` | 黄色 | `warp_debug` | 显示最终右车道拟合曲线 |
+| `build_debug_frame()` | `self.img / self.warp_img / self.edges` 标签 | **文字** `cv2.putText` | `(0,255,0)` | 绿色 | 三个调试副本 | 标记当前调试图像类型 |
+| `build_debug_frame()` | `state/task/x_error...` | **文字** `cv2.putText` | `(0,0,255)` | 红色 | `debug_frame` | 显示当前运行状态 |
+| `img_preprocess()` | 巡线有效区域 | **填充矩形** `cv2.rectangle` | 灰度值 `255` | 白色 | `edges_mask` | 生成 ROI 掩膜，不是直接画在摄像头画面上 |

@@ -12,6 +12,9 @@ import numpy as np
 import serial
 from sklearn.cluster import KMeans
 
+import json
+from urllib.parse import parse_qs
+
 
 cap = cv2.VideoCapture(0)
 
@@ -1536,6 +1539,59 @@ class Bike_class:
         )
         return debug_frame
 
+    def get_debug_pixel(self, view, x, y):
+        """读取调试视图指定坐标处的 RGB 和 OpenCV HSV。"""
+
+        if view == 0:
+            frame = self.img
+        elif view == 1:
+            frame = self.warp_img
+        elif view == 2:
+            frame = self.edges
+        else:
+            return None
+
+        if frame is None:
+            return None
+
+        height, width = frame.shape[:2]
+
+        if x < 0 or x >= width or y < 0 or y >= height:
+            return None
+
+        # edges 是单通道灰度图
+        if len(frame.shape) == 2:
+            value = int(frame[y, x])
+            b = value
+            g = value
+            r = value
+
+        else:
+            # OpenCV 图像内部排列是 BGR
+            b, g, r = frame[y, x][:3]
+            b = int(b)
+            g = int(g)
+            r = int(r)
+
+        # 构造一个 1×1 的 BGR 图像，让 OpenCV 自己完成 HSV 转换
+        bgr_pixel = np.uint8([[[b, g, r]]])
+
+        hsv_pixel = cv2.cvtColor(
+            bgr_pixel,
+            cv2.COLOR_BGR2HSV
+        )[0, 0]
+
+        h = int(hsv_pixel[0])
+        s = int(hsv_pixel[1])
+        v = int(hsv_pixel[2])
+
+        return {
+            "x": x,
+            "y": y,
+            "rgb": [r, g, b],
+            "hsv": [h, s, v],
+        }
+
     def update_debug_stream(self):
         """编码并更新远程调试流的最新一帧。"""
         if self.debug_stream_server is None:
@@ -1563,7 +1619,7 @@ class Bike_class:
 
         class DebugStreamHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                request_path = self.path.partition("?")[0]
+                request_path, _, query_string = self.path.partition("?")
                 if request_path in ("/", "/debug_overlay.html"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1576,6 +1632,35 @@ class Bike_class:
                     )
                     self.end_headers()
                     self.wfile.write(debug_page)
+                    return
+
+                if request_path == "/pixel":
+                    try:
+                        params = parse_qs(query_string)
+
+                        view = int(params["view"][0])
+                        x = int(params["x"][0])
+                        y = int(params["y"][0])
+
+                        pixel_info = bike.get_debug_pixel(view, x, y)
+
+                        if pixel_info is None:
+                            self.send_error(404, "pixel unavailable")
+                            return
+
+                        body = json.dumps(pixel_info).encode("utf-8")
+
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+
+                        self.wfile.write(body)
+
+                    except (KeyError, ValueError, IndexError):
+                        self.send_error(400, "invalid pixel query")
+
                     return
 
                 if request_path != "/stream.mjpg":

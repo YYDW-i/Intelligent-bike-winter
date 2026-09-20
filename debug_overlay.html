@@ -241,6 +241,15 @@
           </div>
           <div class="readout">
             <span id="cursorPosition">光标：(—, —)</span>
+
+            <span id="rgbValue">
+                RGB：(—, —, —)
+            </span>
+
+            <span id="hsvValue">
+                HSV：(—, —, —)
+            </span>
+
             <span id="dragMeasure">测量：—</span>
             <span>范围：x=0～639，y=0～479</span>
           </div>
@@ -309,6 +318,9 @@
     const streamStatus = document.querySelector("#streamStatus");
     const cursorPosition = document.querySelector("#cursorPosition");
     const dragMeasure = document.querySelector("#dragMeasure");
+    const rgbValue = document.querySelector("#rgbValue");
+    const hsvValue = document.querySelector("#hsvValue");
+
     const annotationList = document.querySelector("#annotationList");
     const saveButton = document.querySelector("#saveAnnotation");
     const cancelEditButton = document.querySelector("#cancelEdit");
@@ -328,6 +340,7 @@
     let showCursor = true;
     let cursor = null;
     let dragStart = null;
+    let lastPixelQueryTime = 0;
     let dragCurrent = null;
     let editingId = null;
     let annotations = loadAnnotations();
@@ -348,6 +361,33 @@
         x: clampInteger(Math.round((event.clientX - rect.left) * WIDTH / rect.width), 0, WIDTH - 1),
         y: clampInteger(Math.round((event.clientY - rect.top) * HEIGHT / rect.height), 0, HEIGHT - 1),
       };
+    }
+
+    async function updatePixelColor(point) {
+      try {
+        const response = await fetch(
+          `/pixel?view=${currentView()}&x=${point.x}&y=${point.y}`,
+          {
+            cache: "no-store",
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        rgbValue.textContent =
+          `RGB：(${data.rgb[0]}, ${data.rgb[1]}, ${data.rgb[2]})`;
+
+        hsvValue.textContent =
+          `HSV：(${data.hsv[0]}, ${data.hsv[1]}, ${data.hsv[2]})`;
+
+      } catch (error) {
+        rgbValue.textContent = "RGB：(—, —, —)";
+        hsvValue.textContent = "HSV：(—, —, —)";
+      }
     }
 
     function normalizeFields() {
@@ -771,6 +811,14 @@
     canvas.addEventListener("pointermove", (event) => {
       cursor = pointFromEvent(event);
       cursorPosition.textContent = `光标：(${cursor.x}, ${cursor.y})`;
+
+      const now = performance.now();
+
+      if (now - lastPixelQueryTime >= 50) {
+        lastPixelQueryTime = now;
+        updatePixelColor(cursor);
+      }
+
       if (dragStart) {
         dragCurrent = cursor;
         fields.x2.value = cursor.x;
@@ -795,6 +843,8 @@
       if (!dragStart) {
         cursor = null;
         cursorPosition.textContent = "光标：(—, —)";
+        rgbValue.textContent = "RGB：(—, —, —)";
+        hsvValue.textContent = "HSV：(—, —, —)";
         draw();
       }
     });
