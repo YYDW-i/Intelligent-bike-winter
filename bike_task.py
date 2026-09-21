@@ -34,6 +34,8 @@ debug_logs = deque(maxlen=200)
 debug_logs_lock = threading.Lock()
 debug_log_sequence = 0
 
+task_or_debug = 0 # 0表示比赛任务，1表示调试模式
+
 def debug_print(message):
 
     global debug_log_sequence
@@ -2023,19 +2025,17 @@ class Bike_class:
         return False
 
 if __name__ == "__main__":
-    bike = Bike_class()
-    while True:
-        bike.main_task()
-
-# ===== 远程可视化调试入口（正式比赛时保持注释） =====
-# 使用时先注释上面的正式入口，再取消下面整段代码的注释。
-# if __name__ == "__main__":
-#     bike = Bike_class()
-#     if not bike.start_debug_stream(8000):
-#         raise RuntimeError("远程视觉调试服务启动失败")
-#     try:
-#         while True:
-#             bike.main_task()
-#             bike.update_debug_stream()
-#     finally:
-#         bike.stop_debug_stream()
+    if task_or_debug == 0:
+        bike = Bike_class()
+        while True:
+            bike.main_task()
+    else:
+        bike = Bike_class()
+        if not bike.start_debug_stream(8000):
+            raise RuntimeError("远程视觉调试服务启动失败")
+        try:
+            while True:
+                bike.main_task()
+                bike.update_debug_stream()
+        finally:
+            bike.stop_debug_stream()
