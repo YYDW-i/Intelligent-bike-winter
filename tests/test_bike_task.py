@@ -1,11 +1,12 @@
 import importlib.util
+import json
 import sys
 import threading
 import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import numpy as np
@@ -25,6 +26,7 @@ def _load_bike_task():
     cv2_stub.putText = lambda frame, *args, **kwargs: frame
     cv2_stub.polylines = lambda frame, *args, **kwargs: frame
     cv2_stub.imencode = lambda *args, **kwargs: (True, _EncodedFrame())
+    cv2_stub.getPerspectiveTransform = lambda *args, **kwargs: np.eye(3)
 
     sklearn_stub = types.ModuleType("sklearn")
     cluster_stub = types.ModuleType("sklearn.cluster")
@@ -294,6 +296,7 @@ class BikeTaskTests(unittest.TestCase):
         bike.task = 0
         bike.error_flag = 0
         bike.x_error = 0
+        bike.x_error1 = -12
         bike.debug_stream_server = None
         bike.debug_stream_thread = None
         bike.debug_stream_frame = None
@@ -312,9 +315,62 @@ class BikeTaskTests(unittest.TestCase):
                 )
             self.assertIn('canvas id="overlay"', debug_page)
             self.assertIn('src="/stream.mjpg"', debug_page)
+            self.assertIn('id="xErrorValue"', debug_page)
+            self.assertIn('id="taskValue"', debug_page)
+
+            with urlopen(f"http://127.0.0.1:{port}/telemetry", timeout=2) as response:
+                telemetry = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(telemetry["x_error1"], -12)
+            self.assertEqual(telemetry["task"], bike_task.TASK_TRAFFIC_LIGHT)
+
+            with urlopen(f"http://127.0.0.1:{port}/logs?after=0", timeout=2) as response:
+                logs = json.loads(response.read().decode("utf-8"))
+            self.assertIn("items", logs)
+            self.assertIn("last_id", logs)
+
+            expected_result = {
+                "points": [[100, 100], [500, 100], [50, 450], [550, 450]],
+                "destination": [[220, 250], [420, 250], [220, 479], [420, 479]],
+            }
+            with patch.object(bike, "set_perspective", return_value=expected_result) as setter:
+                request = Request(
+                    f"http://127.0.0.1:{port}/set_perspective",
+                    data=json.dumps({"points": expected_result["points"]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(request, timeout=2) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(result, expected_result)
+                setter.assert_called_once_with(expected_result["points"])
+
             self.assertTrue(bike.update_debug_stream())
         finally:
             bike.stop_debug_stream()
+
+    def test_perspective_points_are_ordered_independent_of_click_order(self):
+        points = [[550, 450], [100, 100], [50, 450], [500, 100]]
+        ordered = bike_task.Bike_class.order_perspective_points(points)
+        np.testing.assert_array_equal(
+            ordered,
+            np.float32([[100, 100], [500, 100], [50, 450], [550, 450]]),
+        )
+
+    def test_set_perspective_saves_and_hot_updates_matrix(self):
+        bike = self.make_bike()
+        points = [[550, 450], [100, 100], [50, 450], [500, 100]]
+        with (
+            patch.object(bike_task.np, "save") as save,
+            patch.object(bike_task.os, "replace") as replace,
+            patch.object(bike_task, "debug_print"),
+        ):
+            result = bike.set_perspective(points)
+
+        np.testing.assert_array_equal(bike.M, np.eye(3))
+        np.testing.assert_array_equal(bike.M_inverse, np.eye(3))
+        self.assertEqual(result["destination"][-1], [420, 479])
+        save.assert_called_once()
+        replace.assert_called_once()
 
 
 if __name__ == "__main__":

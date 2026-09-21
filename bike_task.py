@@ -31,8 +31,12 @@ LOG_FILE = (
 cap = cv2.VideoCapture(0)
 
 debug_logs = deque(maxlen=200)
+debug_logs_lock = threading.Lock()
+debug_log_sequence = 0
 
 def debug_print(message):
+
+    global debug_log_sequence
 
     current_time = time.strftime(
         "%Y-%m-%d %H:%M:%S"
@@ -45,12 +49,15 @@ def debug_print(message):
 
 
     # 2. 保存网页调试日志
-    debug_logs.append(
-        {
-            "time": current_time,
-            "message": str(message)
-        }
-    )
+    with debug_logs_lock:
+        debug_log_sequence += 1
+        debug_logs.append(
+            {
+                "id": debug_log_sequence,
+                "time": current_time,
+                "message": str(message)
+            }
+        )
 
 
     # 3. 保存本地文件
@@ -288,9 +295,10 @@ class Bike_class:
     #    )
     #    self.M = cv2.getPerspectiveTransform(pts1, pts2)
     #    self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
-        self.M=np.load(
-            "perspective_M.npy"
-        )
+        matrix_path = Path(__file__).resolve().with_name("perspective_M.npy")
+        self.M = np.load(matrix_path)
+        if self.M.shape != (3, 3) or not np.isfinite(self.M).all():
+            raise ValueError(f"透视矩阵无效: {matrix_path}")
 
 
         self.M_inverse=np.linalg.inv(
@@ -1717,10 +1725,20 @@ class Bike_class:
                     return
 
                 if request_path == "/logs":
+                    try:
+                        params = parse_qs(query_string)
+                        after = int(params.get("after", ["0"])[0])
+                    except (TypeError, ValueError):
+                        self.send_error(400, "invalid log cursor")
+                        return
+
+                    with debug_logs_lock:
+                        logs = [item for item in debug_logs if item["id"] > after]
+                        latest_id = debug_log_sequence
 
                     body = json.dumps(
-                        list(debug_logs),
-                        ensure_ascii=False
+                        {"items": logs, "last_id": latest_id},
+                        ensure_ascii=False,
                     ).encode("utf-8")
 
 
@@ -1747,6 +1765,28 @@ class Bike_class:
 
                     return
 
+                if request_path == "/telemetry":
+                    state_name = (
+                        bike.state.name
+                        if isinstance(bike.state, State)
+                        else str(bike.state)
+                    )
+                    body = json.dumps(
+                        {
+                            "x_error1": bike.x_error1,
+                            "task": bike.task,
+                            "state": state_name,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
                 if request_path != "/stream.mjpg":
                     self.send_error(404)
                     return
@@ -1770,6 +1810,40 @@ class Bike_class:
                         time.sleep(0.03)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+            def do_POST(self):
+                request_path, _, _ = self.path.partition("?")
+                if request_path != "/set_perspective":
+                    self.send_error(404)
+                    return
+
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                    if content_length <= 0 or content_length > 4096:
+                        raise ValueError("请求内容长度无效")
+                    payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                    result = bike.set_perspective(payload.get("points"))
+                    body = json.dumps(result, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as error:
+                    body = json.dumps(
+                        {"error": str(error)},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self.send_response(400)
+                except Exception as error:
+                    debug_print(f"保存透视矩阵失败: {error}")
+                    body = json.dumps(
+                        {"error": "保存透视矩阵失败"},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self.send_response(500)
+
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
 
             def log_message(self, format, *args):
                 return
@@ -1811,29 +1885,70 @@ class Bike_class:
         debug_print("远程视觉调试已关闭")
         return True
 
-    def set_perspective(points):
+    @staticmethod
+    def order_perspective_points(points):
+        """把任意点击顺序的四点整理为左上、右上、左下、右下。"""
+        source = np.asarray(points, dtype=np.float32)
+        if source.shape != (4, 2) or not np.isfinite(source).all():
+            raise ValueError("points 必须是 4 个有效的 [x, y] 坐标")
+        if (
+            np.any(source[:, 0] < 0)
+            or np.any(source[:, 0] >= 640)
+            or np.any(source[:, 1] < 0)
+            or np.any(source[:, 1] >= 480)
+        ):
+            raise ValueError("透视点必须位于 640x480 相机画面内")
 
-        pts1=np.float32(points)
+        distances = np.linalg.norm(source[:, None, :] - source[None, :, :], axis=2)
+        distances += np.eye(4, dtype=np.float32) * 10000
+        if float(np.min(distances)) < 5:
+            raise ValueError("透视点过近或重复")
 
+        by_y = source[np.argsort(source[:, 1])]
+        top = by_y[:2][np.argsort(by_y[:2, 0])]
+        bottom = by_y[2:][np.argsort(by_y[2:, 0])]
+        ordered = np.vstack((top, bottom)).astype(np.float32)
 
-        pts2=np.float32([
-            [220,250],
-            [420,250],
-            [220,480],
-            [420,480]
-        ])
-
-
-        M=cv2.getPerspectiveTransform(
-            pts1,
-            pts2
+        polygon = ordered[[0, 1, 3, 2]]
+        polygon_next = np.roll(polygon, -1, axis=0)
+        area = 0.5 * abs(
+            float(np.sum(polygon[:, 0] * polygon_next[:, 1]))
+            - float(np.sum(polygon[:, 1] * polygon_next[:, 0]))
         )
+        if area < 1000 or float(np.mean(bottom[:, 1]) - np.mean(top[:, 1])) < 20:
+            raise ValueError("四点范围过小或上下边界不清晰")
+        return ordered
 
-
-        np.save(
-            "perspective_M.npy",
-            M
+    def set_perspective(self, points):
+        """校验四点、保存矩阵，并立即更新当前调试实例。"""
+        source = self.order_perspective_points(points)
+        destination = np.float32(
+            [
+                [220, 250],
+                [420, 250],
+                [220, 479],
+                [420, 479],
+            ]
         )
+        matrix = cv2.getPerspectiveTransform(source, destination)
+        if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+            raise ValueError("无法由当前四点生成有效透视矩阵")
+
+        matrix_inverse = np.linalg.inv(matrix)
+        matrix_path = Path(__file__).resolve().with_name("perspective_M.npy")
+        temporary_path = matrix_path.with_suffix(".tmp.npy")
+        np.save(temporary_path, matrix)
+        os.replace(temporary_path, matrix_path)
+
+        self.M = matrix
+        self.M_inverse = matrix_inverse
+        self.M_inverse_list = matrix_inverse.flatten()
+        ordered_points = source.astype(int).tolist()
+        debug_print(f"透视矩阵已更新，原图四点: {ordered_points}")
+        return {
+            "points": ordered_points,
+            "destination": destination.astype(int).tolist(),
+        }
 
     def save_debug_frame(self, file_path):
         """把当前三栏调试画面保存到指定路径。"""
