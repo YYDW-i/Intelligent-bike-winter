@@ -445,6 +445,7 @@
     let editingId = null;
     let annotations = loadAnnotations();
     let perspectivePoints = [];
+    let perspectiveApiAvailable = false;
     let logCursor = 0;
 
     function clampInteger(value, min, max) {
@@ -504,15 +505,39 @@
     }
 
     function updatePerspectiveControls(message = "", tone = "") {
-      savePerspectiveButton.disabled = perspectivePoints.length !== 4;
+      savePerspectiveButton.disabled =
+        perspectivePoints.length !== 4 || !perspectiveApiAvailable;
       perspectiveStatus.className = `perspective-status${tone ? ` ${tone}` : ""}`;
       if (message) {
         perspectiveStatus.textContent = message;
       } else if (activeTool === "perspective") {
-        perspectiveStatus.textContent = `请在相机图点击赛道四角（已选 ${perspectivePoints.length}/4），顺序不限。`;
+        perspectiveStatus.textContent = perspectiveApiAvailable
+          ? `请在相机图点击赛道四角（已选 ${perspectivePoints.length}/4），顺序不限。`
+          : "透视保存接口未连接；请用调试模式启动 bike_task.py。";
       } else {
         perspectiveStatus.textContent = "";
       }
+    }
+
+    async function readJsonResponse(response, actionName) {
+      const responseText = await response.text();
+      let payload;
+      try {
+        payload = JSON.parse(responseText);
+      } catch (error) {
+        const returnedHtml = responseText.trimStart().startsWith("<");
+        if (returnedHtml) {
+          throw new Error(
+            `${actionName}接口返回了 HTML（HTTP ${response.status}）。` +
+            "请设置 task_or_debug=1，通过 bike_task.py 的 8000 端口打开页面，并重启 Python 进程后刷新。"
+          );
+        }
+        throw new Error(`${actionName}接口返回了无效数据（HTTP ${response.status}）。`);
+      }
+      if (!response.ok) {
+        throw new Error(payload.error || `${actionName}失败（HTTP ${response.status}）`);
+      }
+      return payload;
     }
 
     function normalizeFields() {
@@ -966,15 +991,15 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ points: perspectivePoints }),
         });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        const result = await readJsonResponse(response, "透视矩阵保存");
         perspectivePoints = result.points;
         updatePerspectiveControls("透视矩阵已保存并立即生效。", "success");
         draw();
       } catch (error) {
         updatePerspectiveControls(`生成失败：${error.message}`, "error");
       } finally {
-        savePerspectiveButton.disabled = perspectivePoints.length !== 4;
+        savePerspectiveButton.disabled =
+          perspectivePoints.length !== 4 || !perspectiveApiAvailable;
       }
     });
 
@@ -1097,18 +1122,24 @@
     }
 
     async function pollTelemetry() {
+      const previousPerspectiveApiState = perspectiveApiAvailable;
       try {
         const response = await fetch("/telemetry", { cache: "no-store" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        const data = await readJsonResponse(response, "调试状态");
+        perspectiveApiAvailable = data.perspective_api === 1;
         xErrorValue.textContent = String(data.x_error1);
         taskValue.textContent = String(data.task);
         const taskName = taskNames[data.task] || "未知阶段";
         taskDetail.textContent = `${taskName} · state=${data.state}`;
         telemetryStatus.textContent = "实时";
       } catch (error) {
+        perspectiveApiAvailable = false;
         telemetryStatus.textContent = "连接失败";
       } finally {
+        if (perspectiveApiAvailable !== previousPerspectiveApiState) {
+          updatePerspectiveControls();
+        }
         window.setTimeout(pollTelemetry, 120);
       }
     }

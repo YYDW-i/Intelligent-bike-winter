@@ -1778,6 +1778,7 @@ class Bike_class:
                             "x_error1": bike.x_error1,
                             "task": bike.task,
                             "state": state_name,
+                            "perspective_api": 1,
                         },
                         ensure_ascii=False,
                     ).encode("utf-8")
@@ -1815,8 +1816,17 @@ class Bike_class:
 
             def do_POST(self):
                 request_path, _, _ = self.path.partition("?")
-                if request_path != "/set_perspective":
-                    self.send_error(404)
+                if request_path not in ("/set_perspective", "/set_perspective/"):
+                    body = json.dumps(
+                        {"error": "unknown debug POST endpoint"},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
 
                 try:

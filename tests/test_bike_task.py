@@ -322,6 +322,7 @@ class BikeTaskTests(unittest.TestCase):
                 telemetry = json.loads(response.read().decode("utf-8"))
             self.assertEqual(telemetry["x_error1"], -12)
             self.assertEqual(telemetry["task"], bike_task.TASK_TRAFFIC_LIGHT)
+            self.assertEqual(telemetry["perspective_api"], 1)
 
             with urlopen(f"http://127.0.0.1:{port}/logs?after=0", timeout=2) as response:
                 logs = json.loads(response.read().decode("utf-8"))
