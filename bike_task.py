@@ -133,6 +133,7 @@ class Bike_args:
         self.speedup_data = struct.pack("!BB", 0xA5, 0x04)      #加速指令
         self.crosswalk_data = struct.pack("!BB", 0xA5, 0x05)    # 仅供旧斑马线代码使用
         self.traffic_light_start_data = struct.pack("!BB", 0xA5, 0x02)      # 仅供旧红绿灯起步使用
+        self.block_speedup_data = struct.pack("!BB", 0xA5, 0x03)    # 仅供锥桶避障加速使用
 
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
 
@@ -694,7 +695,7 @@ class Bike_class:
                         + mid_fit[1] * self.y1
                         + mid_fit[2]
                     )
-                    debug_print("正常模式")
+                    #debug_print("正常模式")
 
                 self.catch_point_source = self.point_reverse_perspective(
                     (self.x_mean, self.y)
@@ -794,6 +795,8 @@ class Bike_class:
                 self.skip_block_nums += 1
                 self.skip_frame_times = 0
                 debug_print("锥桶避障完成，恢复双线中间巡线")
+                self.ser.write(self.bike_args.block_speedup_data)
+                self.ser.flushOutput()
 
                 if self.skip_block_nums == 1:
                     self.task = TASK_SPEED_BUMP
@@ -1252,7 +1255,7 @@ class Bike_class:
 
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
-        elif (self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
+        elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.ser.flushOutput()
             self.waiting_for_green = False
