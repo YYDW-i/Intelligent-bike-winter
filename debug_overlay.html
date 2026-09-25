@@ -152,12 +152,10 @@
       position: absolute;
       top: 0;
       left: 0;
-      width: 300%;
+      width: 100%;
       height: 100%;
-      max-width: none;
       object-fit: fill;
       pointer-events: none;
-      transition: left .18s ease;
     }
 
     #overlay {
@@ -289,14 +287,14 @@
 
         <div class="stage-wrap">
           <div id="stage" class="stage">
-            <img id="stream" src="/stream.mjpg" alt="无人自行车实时调试画面">
+            <img id="stream" alt="无人自行车实时调试画面">
             <canvas id="overlay" width="640" height="480"></canvas>
           </div>
           <div class="readout">
             <span id="cursorPosition">光标：(—, —)</span>
 
-            <span id="rgbValue">
-                RGB：(—, —, —)
+            <span id="bgrValue">
+                BGR：(—, —, —)
             </span>
 
             <span id="hsvValue">
@@ -309,7 +307,7 @@
         </div>
 
         <p class="hint">
-          在画面上拖动可填写坐标，松开后点击“添加标注”；也可直接输入整数坐标。
+          单击画面会固定显示该点的 BGR/HSV；拖动可填写坐标，松开后点击“添加标注”，也可直接输入整数坐标。
           方框显示宽高，直线显示 Δx、Δy 和长度。所有标注只保存在当前浏览器，不会写入正式视觉帧。
         </p>
       </section>
@@ -410,7 +408,7 @@
     const streamStatus = document.querySelector("#streamStatus");
     const cursorPosition = document.querySelector("#cursorPosition");
     const dragMeasure = document.querySelector("#dragMeasure");
-    const rgbValue = document.querySelector("#rgbValue");
+    const bgrValue = document.querySelector("#bgrValue");
     const hsvValue = document.querySelector("#hsvValue");
     const xErrorValue = document.querySelector("#xErrorValue");
     const taskValue = document.querySelector("#taskValue");
@@ -439,14 +437,19 @@
     let showCursor = true;
     let cursor = null;
     let dragStart = null;
-    let lastPixelQueryTime = 0;
-    let pixelRequestPending = false;
+    let pixelRequestController = null;
     let dragCurrent = null;
     let editingId = null;
     let annotations = loadAnnotations();
     let perspectivePoints = [];
     let perspectiveApiAvailable = false;
     let logCursor = 0;
+    let streamView = 0;
+    let streamReady = false;
+    let streamReconnectTimer = null;
+    let streamRefreshTimer = null;
+    let apiConnected = false;
+    let telemetryFailures = 0;
 
     function clampInteger(value, min, max) {
       const number = Number.parseInt(value, 10);
@@ -466,34 +469,51 @@
       };
     }
 
+    async function fetchJsonWithTimeout(
+      url,
+      options = {},
+      timeoutMs = 2000,
+      actionName = "请求",
+    ) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        return await readJsonResponse(response, actionName);
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+
     async function updatePixelColor(point) {
-      if (pixelRequestPending) return;
-      pixelRequestPending = true;
+      if (pixelRequestController) pixelRequestController.abort();
+      const controller = new AbortController();
+      pixelRequestController = controller;
+      const queriedView = currentView();
+      const timeout = window.setTimeout(() => controller.abort(), 2000);
       try {
         const response = await fetch(
-          `/pixel?view=${currentView()}&x=${point.x}&y=${point.y}`,
+          `/pixel?view=${queriedView}&x=${point.x}&y=${point.y}`,
           {
             cache: "no-store",
+            signal: controller.signal,
           }
         );
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        rgbValue.textContent =
-          `RGB：(${data.rgb[0]}, ${data.rgb[1]}, ${data.rgb[2]})`;
+        const data = await readJsonResponse(response, "像素取色");
+        if (controller.signal.aborted || queriedView !== currentView()) return;
+        const bgr = data.bgr || [data.rgb[2], data.rgb[1], data.rgb[0]];
+        bgrValue.textContent =
+          `BGR：(${bgr[0]}, ${bgr[1]}, ${bgr[2]})`;
 
         hsvValue.textContent =
           `HSV：(${data.hsv[0]}, ${data.hsv[1]}, ${data.hsv[2]})`;
-
       } catch (error) {
-        rgbValue.textContent = "RGB：(—, —, —)";
+        if (error.name === "AbortError") return;
+        bgrValue.textContent = "BGR：(读取失败)";
         hsvValue.textContent = "HSV：(—, —, —)";
       } finally {
-        pixelRequestPending = false;
+        window.clearTimeout(timeout);
+        if (pixelRequestController === controller) pixelRequestController = null;
       }
     }
 
@@ -505,15 +525,14 @@
     }
 
     function updatePerspectiveControls(message = "", tone = "") {
-      savePerspectiveButton.disabled =
-        perspectivePoints.length !== 4 || !perspectiveApiAvailable;
+      savePerspectiveButton.disabled = perspectivePoints.length !== 4;
       perspectiveStatus.className = `perspective-status${tone ? ` ${tone}` : ""}`;
       if (message) {
         perspectiveStatus.textContent = message;
       } else if (activeTool === "perspective") {
         perspectiveStatus.textContent = perspectiveApiAvailable
           ? `请在相机图点击赛道四角（已选 ${perspectivePoints.length}/4），顺序不限。`
-          : "透视保存接口未连接；请用调试模式启动 bike_task.py。";
+          : `接口正在恢复（已选 ${perspectivePoints.length}/4）；选满后仍可点击生成并重试。`;
       } else {
         perspectiveStatus.textContent = "";
       }
@@ -853,8 +872,56 @@
       draw();
     }
 
+    function renderConnectionStatus() {
+      if (!apiConnected) {
+        statusDot.className = telemetryFailures >= 3
+          ? "status-dot offline"
+          : "status-dot";
+        streamStatus.textContent = telemetryFailures >= 3
+          ? "调试服务未连接"
+          : "正在连接调试服务";
+        return;
+      }
+      statusDot.className = streamReady ? "status-dot online" : "status-dot";
+      streamStatus.textContent = streamReady
+        ? "视频流已连接"
+        : "服务在线，视频流重连中";
+    }
+
+    function reconnectStream() {
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      if (streamRefreshTimer !== null) {
+        window.clearTimeout(streamRefreshTimer);
+      }
+      streamReady = false;
+      stream.src = `/stream.mjpg?view=${streamView}&t=${Date.now()}`;
+      streamRefreshTimer = window.setTimeout(() => {
+        streamRefreshTimer = null;
+        reconnectStream();
+      }, 20000);
+      renderConnectionStatus();
+    }
+
+    function scheduleStreamReconnect() {
+      if (streamRefreshTimer !== null) {
+        window.clearTimeout(streamRefreshTimer);
+        streamRefreshTimer = null;
+      }
+      if (streamReconnectTimer !== null) return;
+      streamReconnectTimer = window.setTimeout(() => {
+        streamReconnectTimer = null;
+        reconnectStream();
+      }, 1000);
+    }
+
     function setView(index) {
-      stream.style.left = `${index * -100}%`;
+      if (streamView !== index) {
+        streamView = index;
+        reconnectStream();
+      }
       finishEdit();
       renderList();
       draw();
@@ -926,12 +993,17 @@
     }
 
     stream.addEventListener("load", () => {
-      statusDot.className = "status-dot online";
-      streamStatus.textContent = "视频流已连接";
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      streamReady = true;
+      renderConnectionStatus();
     });
     stream.addEventListener("error", () => {
-      statusDot.className = "status-dot offline";
-      streamStatus.textContent = "视频流未连接";
+      streamReady = false;
+      renderConnectionStatus();
+      scheduleStreamReconnect();
     });
 
     document.querySelectorAll(".tool").forEach((button) => {
@@ -986,20 +1058,26 @@
       updatePerspectiveControls("正在生成透视矩阵……");
       savePerspectiveButton.disabled = true;
       try {
-        const response = await fetch("/set_perspective", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ points: perspectivePoints }),
-        });
-        const result = await readJsonResponse(response, "透视矩阵保存");
+        const result = await fetchJsonWithTimeout(
+          "/set_perspective",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ points: perspectivePoints }),
+          },
+          4000,
+          "透视矩阵保存",
+        );
         perspectivePoints = result.points;
         updatePerspectiveControls("透视矩阵已保存并立即生效。", "success");
         draw();
       } catch (error) {
-        updatePerspectiveControls(`生成失败：${error.message}`, "error");
+        const message = error.name === "AbortError"
+          ? "请求超时，请检查 SSH 端口转发后重试"
+          : error.message;
+        updatePerspectiveControls(`生成失败：${message}`, "error");
       } finally {
-        savePerspectiveButton.disabled =
-          perspectivePoints.length !== 4 || !perspectiveApiAvailable;
+        savePerspectiveButton.disabled = perspectivePoints.length !== 4;
       }
     });
 
@@ -1024,6 +1102,8 @@
       dragStart = pointFromEvent(event);
       dragCurrent = dragStart;
       cursor = dragStart;
+      cursorPosition.textContent = `光标：(${cursor.x}, ${cursor.y})`;
+      void updatePixelColor(dragStart);
       fields.x1.value = dragStart.x;
       fields.y1.value = dragStart.y;
       fields.x2.value = dragStart.x;
@@ -1046,13 +1126,6 @@
     canvas.addEventListener("pointermove", (event) => {
       cursor = pointFromEvent(event);
       cursorPosition.textContent = `光标：(${cursor.x}, ${cursor.y})`;
-
-      const now = performance.now();
-
-      if (now - lastPixelQueryTime >= 80) {
-        lastPixelQueryTime = now;
-        updatePixelColor(cursor);
-      }
 
       if (dragStart) {
         dragCurrent = cursor;
@@ -1078,14 +1151,13 @@
       if (!dragStart) {
         cursor = null;
         cursorPosition.textContent = "光标：(—, —)";
-        rgbValue.textContent = "RGB：(—, —, —)";
-        hsvValue.textContent = "HSV：(—, —, —)";
         draw();
       }
     });
 
     setTool(activeTool);
     setView(currentView());
+    reconnectStream();
 
     function appendLogs(items) {
       if (!items.length) return;
@@ -1108,39 +1180,54 @@
 
     async function pollLogs() {
       try {
-        const response = await fetch(`/logs?after=${logCursor}`, { cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const payload = await response.json();
+        const payload = await fetchJsonWithTimeout(
+          `/logs?after=${logCursor}`,
+          { cache: "no-store" },
+          2000,
+          "调试日志",
+        );
         appendLogs(payload.items || []);
         logCursor = Number.isFinite(payload.last_id) ? payload.last_id : logCursor;
         logStatus.textContent = "实时";
       } catch (error) {
         logStatus.textContent = "连接失败";
       } finally {
-        window.setTimeout(pollLogs, 500);
+        window.setTimeout(pollLogs, 1000);
       }
     }
 
     async function pollTelemetry() {
       const previousPerspectiveApiState = perspectiveApiAvailable;
       try {
-        const response = await fetch("/telemetry", { cache: "no-store" });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await readJsonResponse(response, "调试状态");
+        const data = await fetchJsonWithTimeout(
+          "/telemetry",
+          { cache: "no-store" },
+          1500,
+          "调试状态",
+        );
         perspectiveApiAvailable = data.perspective_api === 1;
+        telemetryFailures = 0;
+        apiConnected = true;
         xErrorValue.textContent = String(data.x_error1);
         taskValue.textContent = String(data.task);
         const taskName = taskNames[data.task] || "未知阶段";
         taskDetail.textContent = `${taskName} · state=${data.state}`;
         telemetryStatus.textContent = "实时";
+        const streamFrameAge = Number(data.stream_frame_age_ms);
+        if (Number.isFinite(streamFrameAge) && streamFrameAge > 3000) {
+          streamReady = false;
+          scheduleStreamReconnect();
+        }
       } catch (error) {
-        perspectiveApiAvailable = false;
-        telemetryStatus.textContent = "连接失败";
+        telemetryFailures += 1;
+        if (telemetryFailures >= 3) apiConnected = false;
+        telemetryStatus.textContent = telemetryFailures >= 3 ? "连接失败" : "短暂重试";
       } finally {
+        renderConnectionStatus();
         if (perspectiveApiAvailable !== previousPerspectiveApiState) {
           updatePerspectiveControls();
         }
-        window.setTimeout(pollTelemetry, 120);
+        window.setTimeout(pollTelemetry, 250);
       }
     }
 

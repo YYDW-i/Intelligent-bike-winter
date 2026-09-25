@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import socket
 import sys
 import threading
 import types
@@ -21,6 +22,8 @@ def _load_bike_task():
     cv2_stub = types.ModuleType("cv2")
     cv2_stub.VideoCapture = lambda *args: None
     cv2_stub.FONT_HERSHEY_SIMPLEX = 0
+    cv2_stub.IMWRITE_JPEG_QUALITY = 1
+    cv2_stub.COLOR_BGR2HSV = 2
     cv2_stub.circle = lambda frame, *args, **kwargs: frame
     cv2_stub.line = lambda frame, *args, **kwargs: frame
     cv2_stub.putText = lambda frame, *args, **kwargs: frame
@@ -299,7 +302,10 @@ class BikeTaskTests(unittest.TestCase):
         bike.x_error1 = -12
         bike.debug_stream_server = None
         bike.debug_stream_thread = None
-        bike.debug_stream_frame = None
+        bike.debug_stream_frames = (None, None, None)
+        bike.debug_stream_frame_id = 0
+        bike.debug_stream_last_update = 0.0
+        bike.debug_stream_interval = 0.0
         bike.debug_stream_lock = threading.Lock()
 
         self.assertTrue(bike.start_debug_stream(0))
@@ -314,15 +320,28 @@ class BikeTaskTests(unittest.TestCase):
                     "text/html",
                 )
             self.assertIn('canvas id="overlay"', debug_page)
-            self.assertIn('src="/stream.mjpg"', debug_page)
+            self.assertIn('id="stream"', debug_page)
+            self.assertIn('/stream.mjpg?view=${streamView}', debug_page)
             self.assertIn('id="xErrorValue"', debug_page)
             self.assertIn('id="taskValue"', debug_page)
+
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                client.sendall(
+                    b"\t\x00\x00\tGET / HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                response = bytearray()
+                while chunk := client.recv(4096):
+                    response.extend(chunk)
+            self.assertIn(b"HTTP/1.1 200", response[:128])
 
             with urlopen(f"http://127.0.0.1:{port}/telemetry", timeout=2) as response:
                 telemetry = json.loads(response.read().decode("utf-8"))
             self.assertEqual(telemetry["x_error1"], -12)
             self.assertEqual(telemetry["task"], bike_task.TASK_TRAFFIC_LIGHT)
             self.assertEqual(telemetry["perspective_api"], 1)
+            self.assertEqual(telemetry["stream_frame_id"], 0)
+            self.assertIsNone(telemetry["stream_frame_age_ms"])
 
             with urlopen(f"http://127.0.0.1:{port}/logs?after=0", timeout=2) as response:
                 logs = json.loads(response.read().decode("utf-8"))
@@ -346,8 +365,75 @@ class BikeTaskTests(unittest.TestCase):
                 setter.assert_called_once_with(expected_result["points"])
 
             self.assertTrue(bike.update_debug_stream())
+            self.assertEqual(bike.debug_stream_frame_id, 1)
+            self.assertEqual(len(bike.debug_stream_frames), 3)
+            with urlopen(
+                f"http://127.0.0.1:{port}/stream.mjpg?view=1",
+                timeout=2,
+            ) as response:
+                self.assertEqual(response.readline(), b"--frame\r\n")
         finally:
             bike.stop_debug_stream()
+
+    def test_debug_pixel_returns_bgr_rgb_and_hsv(self):
+        bike = self.make_bike()
+        bike.img = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.img[20, 10] = [7, 8, 9]
+        with patch.object(
+            bike_task.cv2,
+            "cvtColor",
+            return_value=np.uint8([[[11, 22, 33]]]),
+            create=True,
+        ):
+            result = bike.get_debug_pixel(0, 10, 20)
+
+        self.assertEqual(result["bgr"], [7, 8, 9])
+        self.assertEqual(result["rgb"], [9, 8, 7])
+        self.assertEqual(result["hsv"], [11, 22, 33])
+
+    def test_get_warp_matrix_prefers_existing_npy(self):
+        bike = self.make_bike()
+        matrix = np.diag([2.0, 3.0, 1.0])
+        with (
+            patch.object(bike_task.Path, "is_file", return_value=True),
+            patch.object(bike_task.np, "load", return_value=matrix) as load,
+            patch.object(bike_task.cv2, "getPerspectiveTransform") as transform,
+        ):
+            bike.get_warp_M()
+
+        load.assert_called_once()
+        self.assertFalse(load.call_args.kwargs["allow_pickle"])
+        transform.assert_not_called()
+        np.testing.assert_array_equal(bike.M, matrix)
+        np.testing.assert_allclose(bike.M_inverse, np.linalg.inv(matrix))
+
+    def test_get_warp_matrix_uses_original_points_when_npy_is_missing(self):
+        bike = self.make_bike()
+        forward = np.diag([2.0, 2.0, 1.0])
+        reverse = np.diag([0.5, 0.5, 1.0])
+        with (
+            patch.object(bike_task.Path, "is_file", return_value=False),
+            patch.object(bike_task.np, "load") as load,
+            patch.object(
+                bike_task.cv2,
+                "getPerspectiveTransform",
+                side_effect=[forward, reverse],
+            ) as transform,
+            patch.object(bike_task, "debug_print"),
+        ):
+            bike.get_warp_M()
+
+        load.assert_not_called()
+        self.assertEqual(transform.call_count, 2)
+        source = np.float32([[172, 330], [461, 330], [75, 475], [546, 475]])
+        destination = np.float32([[220, 250], [420, 250], [220, 480], [420, 480]])
+        np.testing.assert_array_equal(transform.call_args_list[0].args[0], source)
+        np.testing.assert_array_equal(transform.call_args_list[0].args[1], destination)
+        np.testing.assert_array_equal(transform.call_args_list[1].args[0], destination)
+        np.testing.assert_array_equal(transform.call_args_list[1].args[1], source)
+        np.testing.assert_array_equal(bike.M, forward)
+        np.testing.assert_array_equal(bike.M_inverse, reverse)
+        np.testing.assert_array_equal(bike.M_inverse_list, reverse.flatten())
 
     def test_perspective_points_are_ordered_independent_of_click_order(self):
         points = [[550, 450], [100, 100], [50, 450], [500, 100]]

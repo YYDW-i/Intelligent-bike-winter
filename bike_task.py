@@ -236,7 +236,10 @@ class Bike_class:
         self.error_x_save_list = []
         self.debug_stream_server = None
         self.debug_stream_thread = None
-        self.debug_stream_frame = None
+        self.debug_stream_frames = (None, None, None)
+        self.debug_stream_frame_id = 0
+        self.debug_stream_last_update = 0.0
+        self.debug_stream_interval = 0.1
         self.debug_stream_lock = threading.Lock()
 
         # 以下变量和模板只供旧赛制函数使用，main_task不会读取
@@ -282,31 +285,31 @@ class Bike_class:
 
     def get_warp_M(self):
         """计算原图到鸟瞰图的透视矩阵及其逆矩阵。"""
-    #    objdx = 200
-    #    objdy = 230
-    #    imgdx = 220
-    #    imgdy = 250
-    #    list_pst = [[172, 330], [461, 330], [75, 475], [546, 475]]
-    #    pts1 = np.float32(list_pst)
-    #    pts2 = np.float32(
-    #        [
-    #            [imgdx, imgdy],
-    #            [imgdx + objdx, imgdy],
-    #            [imgdx, imgdy + objdy],
-    #            [imgdx + objdx, imgdy + objdy],
-    #        ]
-    #    )
-    #    self.M = cv2.getPerspectiveTransform(pts1, pts2)
-    #    self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
         matrix_path = Path(__file__).resolve().with_name("perspective_M.npy")
-        self.M = np.load(matrix_path)
-        if self.M.shape != (3, 3) or not np.isfinite(self.M).all():
-            raise ValueError(f"透视矩阵无效: {matrix_path}")
-
-
-        self.M_inverse=np.linalg.inv(
-            self.M
-        )
+        if matrix_path.is_file():
+            self.M = np.load(matrix_path, allow_pickle=False)
+            if self.M.shape != (3, 3) or not np.isfinite(self.M).all():
+                raise ValueError(f"透视矩阵无效: {matrix_path}")
+            self.M_inverse = np.linalg.inv(self.M)
+        else:
+            # 沿用原代码中已经实车调好的固定标定参数。
+            objdx = 200
+            objdy = 230
+            imgdx = 220
+            imgdy = 250
+            list_pst = [[172, 330], [461, 330], [75, 475], [546, 475]]
+            pts1 = np.float32(list_pst)
+            pts2 = np.float32(
+                [
+                    [imgdx, imgdy],
+                    [imgdx + objdx, imgdy],
+                    [imgdx, imgdy + objdy],
+                    [imgdx + objdx, imgdy + objdy],
+                ]
+            )
+            self.M = cv2.getPerspectiveTransform(pts1, pts2)
+            self.M_inverse = cv2.getPerspectiveTransform(pts2, pts1)
+            debug_print(f"未找到 {matrix_path.name}，使用原固定逆透视参数")
         self.M_inverse_list = self.M_inverse.flatten()
 
     def point_reverse_perspective(self, point):
@@ -1544,8 +1547,8 @@ class Bike_class:
             )
         return False
 
-    def build_debug_frame(self):
-        """在图像副本上生成三栏调试画面，不污染正式视觉数据。"""
+    def build_debug_views(self):
+        """生成三个独立调试视图，不污染正式视觉数据。"""
         image_width, image_height = self.img_size
 
         def prepare_frame(frame):
@@ -1588,25 +1591,29 @@ class Bike_class:
                 2,
             )
 
-        debug_frame = np.hstack((img_debug, warp_debug, edges_debug))
         state_name = self.state.name if isinstance(self.state, State) else str(self.state)
         status_text = (
-            f"state={state_name} task={self.task} error_flag={self.error_flag} "
-            f"x_error={self.x_error} leftx_mean={self.leftx_mean} rightx_mean={self.rightx_mean}"
+            f"state={state_name} task={self.task} "
+            f"error_flag={self.error_flag} x_error={self.x_error1}"
         )
-        cv2.putText(
-            debug_frame,
-            status_text,
-            (10, image_height - 15),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 0, 255),
-            2,
-        )
-        return debug_frame
+        for frame in (img_debug, warp_debug, edges_debug):
+            cv2.putText(
+                frame,
+                status_text,
+                (10, image_height - 15),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 0, 255),
+                2,
+            )
+        return img_debug, warp_debug, edges_debug
+
+    def build_debug_frame(self):
+        """在图像副本上生成三栏调试画面，不污染正式视觉数据。"""
+        return np.hstack(self.build_debug_views())
 
     def get_debug_pixel(self, view, x, y):
-        """读取调试视图指定坐标处的 RGB 和 OpenCV HSV。"""
+        """读取调试视图指定坐标处的 BGR、RGB 和 OpenCV HSV。"""
 
         if view == 0:
             frame = self.img
@@ -1654,6 +1661,7 @@ class Bike_class:
         return {
             "x": x,
             "y": y,
+            "bgr": [b, g, r],
             "rgb": [r, g, b],
             "hsv": [h, s, v],
         }
@@ -1662,12 +1670,27 @@ class Bike_class:
         """编码并更新远程调试流的最新一帧。"""
         if self.debug_stream_server is None:
             return False
-        debug_frame = self.build_debug_frame()
-        encode_ok, encoded_frame = cv2.imencode(".jpg", debug_frame)
-        if not encode_ok:
-            return False
+
+        now = time.monotonic()
+        if now - self.debug_stream_last_update < self.debug_stream_interval:
+            return True
+
+        encoded_frames = []
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 72]
+        for debug_view in self.build_debug_views():
+            encode_ok, encoded_frame = cv2.imencode(
+                ".jpg",
+                debug_view,
+                encode_params,
+            )
+            if not encode_ok:
+                return False
+            encoded_frames.append(encoded_frame.tobytes())
+
         with self.debug_stream_lock:
-            self.debug_stream_frame = encoded_frame.tobytes()
+            self.debug_stream_frames = tuple(encoded_frames)
+            self.debug_stream_frame_id += 1
+            self.debug_stream_last_update = now
         return True
 
     def start_debug_stream(self, port=8000):
@@ -1684,8 +1707,34 @@ class Bike_class:
             return False
 
         class DebugStreamHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def handle(self):
+                try:
+                    super().handle()
+                except (ConnectionAbortedError, ConnectionResetError, OSError):
+                    # 浏览器刷新、切换视图或 SSH 隧道重连时属于正常断开。
+                    pass
+
+            def parse_request(self):
+                # 部分 SSH 转发/代理会在请求行前混入 NUL 和制表符。
+                cleaned_line = self.raw_requestline.lstrip(b"\x00\t ")
+                prefix_length = len(self.raw_requestline) - len(cleaned_line)
+                if (
+                    0 < prefix_length <= 64
+                    and cleaned_line.startswith((b"GET ", b"POST ", b"HEAD "))
+                ):
+                    self.raw_requestline = cleaned_line
+                return super().parse_request()
+
             def do_GET(self):
                 request_path, _, query_string = self.path.partition("?")
+                if request_path == "/favicon.ico":
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
                 if request_path in ("/", "/debug_overlay.html"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1776,12 +1825,22 @@ class Bike_class:
                         if isinstance(bike.state, State)
                         else str(bike.state)
                     )
+                    with bike.debug_stream_lock:
+                        stream_frame_id = bike.debug_stream_frame_id
+                        stream_last_update = bike.debug_stream_last_update
+                    stream_frame_age_ms = (
+                        max(0, int((time.monotonic() - stream_last_update) * 1000))
+                        if stream_last_update > 0
+                        else None
+                    )
                     body = json.dumps(
                         {
                             "x_error1": bike.x_error1,
                             "task": bike.task,
                             "state": state_name,
                             "perspective_api": 1,
+                            "stream_frame_id": stream_frame_id,
+                            "stream_frame_age_ms": stream_frame_age_ms,
                         },
                         ensure_ascii=False,
                     ).encode("utf-8")
@@ -1797,24 +1856,39 @@ class Bike_class:
                     self.send_error(404)
                     return
 
+                try:
+                    params = parse_qs(query_string)
+                    view = int(params.get("view", ["0"])[0])
+                    if view not in (0, 1, 2):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    self.send_error(400, "invalid stream view")
+                    return
+
+                self.close_connection = True
                 self.send_response(200)
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Connection", "close")
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
+                last_frame_id = -1
                 try:
                     while bike.debug_stream_server is not None:
                         with bike.debug_stream_lock:
-                            frame = bike.debug_stream_frame
-                        if frame is None:
-                            time.sleep(0.05)
+                            frame_id = bike.debug_stream_frame_id
+                            frame = bike.debug_stream_frames[view]
+                        if frame is None or frame_id == last_frame_id:
+                            time.sleep(0.02)
                             continue
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
                         self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
                         self.wfile.write(frame)
                         self.wfile.write(b"\r\n")
-                        time.sleep(0.03)
-                except (BrokenPipeError, ConnectionResetError):
+                        self.wfile.flush()
+                        last_frame_id = frame_id
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
                     pass
 
             def do_POST(self):
@@ -1896,7 +1970,7 @@ class Bike_class:
         if thread is not None:
             thread.join(timeout=1)
         with self.debug_stream_lock:
-            self.debug_stream_frame = None
+            self.debug_stream_frames = (None, None, None)
         debug_print("远程视觉调试已关闭")
         return True
 
