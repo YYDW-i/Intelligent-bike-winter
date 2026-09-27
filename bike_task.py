@@ -165,6 +165,17 @@ class Bike_class:
         self.dynamic_center_x = 320
         self.left_fit = None  # 二次拟合系数[a, b, c]，即x=a*y²+b*y+c
         self.right_fit = None
+        # 历史fit用于下一帧粗定位；valid只表示“本帧重新观测并通过校验”。
+        self.left_fit_valid = False
+        self.right_fit_valid = False
+        self.left_fit_residual = None
+        self.right_fit_residual = None
+        self.left_fit_y_range = None
+        self.right_fit_y_range = None
+        self.left_fit_missed_frames = 0
+        self.right_fit_missed_frames = 0
+        self.lane_width_px = None
+        self.lane_pair_valid = False
         self.skip_frame_times = 0
         self.initial_skip_frame_times_deviate = 50
         self.initial_skip_frame_times_back = 75
@@ -224,6 +235,8 @@ class Bike_class:
         self.x_error1 = 0
         self.x_error_last = 100  # 首次发送转向量的哨兵值
         self.error_flag = 0
+        self.control_target_valid = False
+        self.last_control_mode = None
 
         # 图像尺寸与拟合曲线采样高度
         self.img_size = (640, 480)
@@ -339,6 +352,113 @@ class Bike_class:
         step = (end_value - start_value) / initial_times
         current_value = end_value - step * current_times
         return int(current_value)
+
+    def _select_hough_x(self, candidates, historical_fit, previous_mean):
+        """按历史曲线、历史粗位置、当前中位数的顺序选择Hough候选。"""
+        if len(candidates) == 1:
+            return int(candidates[0])
+
+        reference_x = None
+        if historical_fit is not None:
+            historical_x = np.polyval(historical_fit, self.y)
+            if np.isfinite(historical_x) and 0 <= historical_x < self.img_size[0]:
+                reference_x = float(historical_x)
+
+        if reference_x is None and previous_mean is not None:
+            if np.isfinite(previous_mean) and 0 < previous_mean < self.img_size[0]:
+                reference_x = float(previous_mean)
+
+        if reference_x is not None:
+            return int(min(candidates, key=lambda point_x: abs(point_x - reference_x)))
+
+        # 首次启动没有时序参考时，以中位数为稳健中心，再吸附到真实候选。
+        median_x = float(np.median(candidates))
+        return int(min(candidates, key=lambda point_x: abs(point_x - median_x)))
+
+    def _fit_lane_curve(
+        self,
+        lane_x,
+        lane_y,
+        valid_window_count,
+        nwindows,
+        window_height,
+        margin,
+        previous_fit,
+        missed_frames,
+        intercept_offset,
+        lane_name,
+    ):
+        """用已有滑窗尺度校验当前帧车道像素，返回可信二次拟合。"""
+        min_valid_windows = max(2, int(math.ceil(nwindows / 3)))
+        min_y_span = window_height * (min_valid_windows - 1)
+        if (
+            len(lane_x) < 3
+            or valid_window_count < min_valid_windows
+            or np.ptp(lane_y) < min_y_span
+        ):
+            return None, None, None
+
+        try:
+            raw_fit, _, rank, _, _ = np.polyfit(lane_y, lane_x, 2, full=True)
+        except (TypeError, ValueError, np.linalg.LinAlgError) as exc:
+            debug_print(f"{lane_name}车道拟合计算失败: {exc}")
+            return None, None, None
+
+        fitted_x = np.polyval(raw_fit, lane_y)
+        residual = float(np.sqrt(np.mean((lane_x - fitted_x) ** 2)))
+        if rank < 3 or not np.isfinite(raw_fit).all() or not np.isfinite(residual):
+            return None, None, None
+        if residual > margin:
+            return None, residual, None
+
+        new_fit = raw_fit.copy()
+        new_fit[2] += intercept_offset
+        sample_y = np.asarray((self.y, self.y1, self.bottom_y), dtype=float)
+        sample_x = np.polyval(new_fit, sample_y)
+        if (
+            not np.isfinite(sample_x).all()
+            or np.any(sample_x < 0)
+            or np.any(sample_x >= self.img_size[0])
+        ):
+            return None, residual, None
+
+        # 仅与紧邻的上一有效帧比较；长期失配后的重捕获不受陈旧fit锁死。
+        if previous_fit is not None and missed_frames == 0:
+            previous_x = np.polyval(previous_fit, sample_y)
+            if (
+                np.isfinite(previous_x).all()
+                and np.max(np.abs(sample_x - previous_x)) > margin * 2
+            ):
+                return None, residual, None
+
+        y_range = (int(np.min(lane_y)), int(np.max(lane_y)))
+        return new_fit, residual, y_range
+
+    def _update_lane_width(self, margin):
+        """仅用本帧双侧可信fit更新车道宽，异常宽度不污染历史值。"""
+        if not (self.left_fit_valid and self.right_fit_valid):
+            return False
+
+        sample_y = np.asarray((self.y, self.y1, self.bottom_y), dtype=float)
+        left_x = np.polyval(self.left_fit, sample_y)
+        right_x = np.polyval(self.right_fit, sample_y)
+        widths = right_x - left_x
+        if (
+            not np.isfinite(widths).all()
+            or np.any(widths <= margin * 2)
+            or np.any(widths >= self.img_size[0])
+        ):
+            return False
+
+        candidate_width = float(np.median(widths))
+        if (
+            self.lane_width_px is not None
+            and abs(candidate_width - self.lane_width_px) > margin * 2
+        ):
+            return False
+
+        self.lane_width_px = candidate_width
+        return True
 
     def img_preprocess(self):
         """生成用于巡线的鸟瞰图和边缘图，并屏蔽蓝色锥桶区域。"""
@@ -487,7 +607,11 @@ class Bike_class:
         right_expected = right_expected or self.double_line_sign == 1
 
         if left_expected and len(self.left_line_x) != 0:
-            self.leftx_mean = int(np.mean(self.left_line_x))
+            self.leftx_mean = self._select_hough_x(
+                self.left_line_x,
+                self.left_fit,
+                self.leftx_mean,
+            )
             cv2.line(
                 self.warp_img,
                 (self.leftx_mean, 0),
@@ -498,7 +622,11 @@ class Bike_class:
             self.left_detect_sign = 1
 
         if right_expected and len(self.right_line_x) != 0:
-            self.rightx_mean = int(np.mean(self.right_line_x))
+            self.rightx_mean = self._select_hough_x(
+                self.right_line_x,
+                self.right_fit,
+                self.rightx_mean,
+            )
             cv2.line(
                 self.warp_img,
                 (self.rightx_mean, 0),
@@ -521,19 +649,35 @@ class Bike_class:
         """用8层滑动窗口追踪车道像素，并分别更新左右二次拟合。"""
         margin = 35
         minpix = 25
+        previous_left_valid = self.left_fit_valid
+        previous_right_valid = self.right_fit_valid
+        previous_left_missed = self.left_fit_missed_frames
+        previous_right_missed = self.right_fit_missed_frames
+
+        # 每帧重新证明有效性；历史fit本身保留，只用于定位与短期恢复。
+        self.left_fit_valid = False
+        self.right_fit_valid = False
+        self.left_fit_residual = None
+        self.right_fit_residual = None
+        self.left_fit_y_range = None
+        self.right_fit_y_range = None
+        self.lane_pair_valid = False
+        self.control_target_valid = False
         try:
             left_expected = self.state in (
                 State.left,
                 State.center,
                 State.left_to_center,
-            )
+            ) or self.double_line_sign == 1
             right_expected = self.state in (
                 State.right,
                 State.center,
                 State.right_to_center,
-            )
-            left_lane_inds = []
-            right_lane_inds = []
+            ) or self.double_line_sign == 1
+            left_fit_inds = []
+            right_fit_inds = []
+            left_valid_windows = 0
+            right_valid_windows = 0
             nwindows = 8
             window_height = np.int32(self.img_size[1] / nwindows)
             nonzero = self.edges.nonzero()
@@ -553,9 +697,12 @@ class Bike_class:
                         & (nonzerox >= win_xleft_low)
                         & (nonzerox < win_xleft_high)
                     ).nonzero()[0]
-                    left_lane_inds.append(good_left_inds)
                     if len(good_left_inds) > minpix:
-                        self.leftx_mean = np.int32(np.mean(nonzerox[good_left_inds]))
+                        left_fit_inds.append(good_left_inds)
+                        left_valid_windows += 1
+                        self.leftx_mean = np.int32(
+                            np.median(nonzerox[good_left_inds])
+                        )
 
                 if right_expected:
                     win_xright_low = self.rightx_mean - margin
@@ -566,69 +713,121 @@ class Bike_class:
                         & (nonzerox >= win_xright_low)
                         & (nonzerox < win_xright_high)
                     ).nonzero()[0]
-                    right_lane_inds.append(good_right_inds)
                     if len(good_right_inds) > minpix:
-                        self.rightx_mean = np.int32(np.mean(nonzerox[good_right_inds]))
+                        right_fit_inds.append(good_right_inds)
+                        right_valid_windows += 1
+                        self.rightx_mean = np.int32(
+                            np.median(nonzerox[good_right_inds])
+                        )
 
-            # 左右两侧分别拟合。本帧某一侧没有足够点时保留上一帧拟合，
-            # 避免单侧阴影或遮挡把另一侧的有效结果一并丢弃。
+            # 只让达到minpix的窗口参与拟合，避免少量局部噪声凑出巨大抛物线。
             if left_expected:
                 left_lane_inds = (
-                    np.concatenate(left_lane_inds)
-                    if left_lane_inds
+                    np.concatenate(left_fit_inds)
+                    if left_fit_inds
                     else np.array([], dtype=np.int64)
                 )
                 leftx = nonzerox[left_lane_inds]
                 lefty = nonzeroy[left_lane_inds]
-                if len(leftx) >= 3:
-                    self.left_fit = np.polyfit(lefty, leftx, 2)
-                    self.left_fit[2] = self.left_fit[2] + 5
-                    _x = (
-                        self.left_fit[0] * self.y ** 2
-                        + self.left_fit[1] * self.y
-                        + self.left_fit[2]
-                    )
+                new_fit, residual, y_range = self._fit_lane_curve(
+                    leftx,
+                    lefty,
+                    left_valid_windows,
+                    nwindows,
+                    window_height,
+                    margin,
+                    self.left_fit,
+                    previous_left_missed,
+                    5,
+                    "左侧",
+                )
+                self.left_fit_residual = residual
+                if new_fit is not None:
+                    self.left_fit = new_fit
+                    self.left_fit_valid = True
+                    self.left_fit_y_range = y_range
+                    current_x = np.polyval(self.left_fit, self.y)
                     self.left_point_source = self.point_reverse_perspective(
-                        (_x, self.y)
+                        (current_x, self.y)
                     )
 
             if right_expected:
                 right_lane_inds = (
-                    np.concatenate(right_lane_inds)
-                    if right_lane_inds
+                    np.concatenate(right_fit_inds)
+                    if right_fit_inds
                     else np.array([], dtype=np.int64)
                 )
                 rightx = nonzerox[right_lane_inds]
                 righty = nonzeroy[right_lane_inds]
-                if len(rightx) >= 3:
-                    self.right_fit = np.polyfit(righty, rightx, 2)
-                    if self.state in (State.right, State.right_to_center):
-                        self.right_fit[2] = self.right_fit[2] - 5
-                    _x = (
-                        self.right_fit[0] * self.y ** 2
-                        + self.right_fit[1] * self.y
-                        + self.right_fit[2]
-                    )
+                right_offset = (
+                    -5 if self.state in (State.right, State.right_to_center) else 0
+                )
+                new_fit, residual, y_range = self._fit_lane_curve(
+                    rightx,
+                    righty,
+                    right_valid_windows,
+                    nwindows,
+                    window_height,
+                    margin,
+                    self.right_fit,
+                    previous_right_missed,
+                    right_offset,
+                    "右侧",
+                )
+                self.right_fit_residual = residual
+                if new_fit is not None:
+                    self.right_fit = new_fit
+                    self.right_fit_valid = True
+                    self.right_fit_y_range = y_range
+                    current_x = np.polyval(self.right_fit, self.y)
                     self.right_point_source = self.point_reverse_perspective(
-                        (_x, self.y)
+                        (current_x, self.y)
                     )
 
+            self.lane_pair_valid = self._update_lane_width(margin)
+
             if self.state == State.center:
-                tracing_available = (
-                    self.left_fit is not None and self.right_fit is not None
-                )
-            elif left_expected:
-                tracing_available = self.left_fit is not None
-            elif right_expected:
-                tracing_available = self.right_fit is not None
+                if self.left_fit_valid and self.right_fit_valid:
+                    tracing_available = self.lane_pair_valid
+                elif self.left_fit_valid or self.right_fit_valid:
+                    tracing_available = (
+                        self.lane_width_px is not None
+                        and np.isfinite(self.lane_width_px)
+                        and self.lane_width_px > 0
+                    )
+                else:
+                    tracing_available = False
+            elif self.state in (State.left, State.left_to_center):
+                tracing_available = self.left_fit_valid
+            elif self.state in (State.right, State.right_to_center):
+                tracing_available = self.right_fit_valid
             else:
                 tracing_available = False
 
+            self.left_fit_missed_frames = (
+                0 if self.left_fit_valid else previous_left_missed + 1
+            )
+            self.right_fit_missed_frames = (
+                0 if self.right_fit_valid else previous_right_missed + 1
+            )
             self.error_flag = 0 if tracing_available else 1
-            if not tracing_available:
-                debug_print(f"滑动窗口无可用拟合结果: state={self.state}, task={self.task}")
+            if (
+                previous_left_valid != self.left_fit_valid
+                or previous_right_valid != self.right_fit_valid
+            ):
+                debug_print(
+                    "车道拟合有效性变化: "
+                    f"left={self.left_fit_valid}, right={self.right_fit_valid}, "
+                    f"state={self.state}, task={self.task}"
+                )
             return tracing_available
         except Exception as e:
+            self.left_fit_valid = False
+            self.right_fit_valid = False
+            self.lane_pair_valid = False
+            self.control_target_valid = False
+            self.left_fit_missed_frames = previous_left_missed + 1
+            self.right_fit_missed_frames = previous_right_missed + 1
             self.error_flag = 1
             debug_print(
                 f"img_swap_windows异常: {e}; state={self.state}, "
