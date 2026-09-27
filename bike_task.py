@@ -94,7 +94,7 @@ class Bike_args:
     def __init__(self):
         # 颜色阈值（OpenCV HSV）
         # 阴影之下亮度阈值可以放宽
-        self.blue_low = np.array([90, 120, 80])
+        self.blue_low = np.array([90, 120, 70])
         self.blue_upper = np.array([125, 255, 255])
         self.yellow_low = np.array([20, 90, 100])
         self.yellow_upper = np.array([35, 255, 255])
@@ -116,7 +116,7 @@ class Bike_args:
         self.traffic_light_confirm_frames = 2
 
         # 巡线参数
-        self.find_current_x_delta_x = 160  # 动态中心左右两侧的粗搜索半宽
+        self.find_current_x_delta_x = 200  # 动态中心左右两侧的粗搜索半宽
         self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
         # 锥桶检测参数
@@ -162,7 +162,7 @@ class Bike_class:
 
         # 巡线状态与拟合结果
         self.state = State.center
-        self.dynamic_center_x = 250
+        self.dynamic_center_x = 320
         self.left_fit = None  # 二次拟合系数[a, b, c]，即x=a*y²+b*y+c
         self.right_fit = None
         self.skip_frame_times = 0
@@ -268,20 +268,20 @@ class Bike_class:
         self.crossroad_mission_complete = 0
         self.remain_looptime = 0
         self.stop_skip_times = 0
-        self.img_left = cv2.imread("left.png")
-        self.img_right = cv2.imread("right.png")
-        self.img_left_small = (
-            cv2.resize(self.img_left, (60, 120))
-            if self.img_left is not None
-            else None
-        )
-        self.img_right_small = (
-            cv2.resize(self.img_right, (60, 120))
-            if self.img_right is not None
-            else None
-        )
-        if self.img_left_small is None or self.img_right_small is None:
-            debug_print("箭头模板图片缺失，历史箭头识别函数将保持停用")
+        #self.img_left = cv2.imread("left.png")
+        #self.img_right = cv2.imread("right.png")
+        #self.img_left_small = (
+        #    cv2.resize(self.img_left, (60, 120))
+        #    if self.img_left is not None
+        #    else None
+        #)
+        #self.img_right_small = (
+        #    cv2.resize(self.img_right, (60, 120))
+        #    if self.img_right is not None
+        #    else None
+        #)
+        #if self.img_left_small is None or self.img_right_small is None:
+        #    debug_print("箭头模板图片缺失，历史箭头识别函数将保持停用")
 
     def get_warp_M(self):
         """计算原图到鸟瞰图的透视矩阵及其逆矩阵。"""
@@ -421,7 +421,7 @@ class Bike_class:
 
         # 只保留鸟瞰图中央x=160～480的巡线区域。
         edges_mask = np.zeros((self.img_size[1], self.img_size[0]), dtype=np.uint8)
-        cv2.rectangle(edges_mask, (160, 0), (480, 480), 255, thickness=cv2.FILLED)
+        cv2.rectangle(edges_mask, (80, 0), (580, 480), 255, thickness=cv2.FILLED)
         self.edges = cv2.bitwise_and(edges, edges, mask=edges_mask)
 
     def img_HoughLines(self):
@@ -1369,6 +1369,7 @@ class Bike_class:
         block_detect_leftx = self.left_point_source[0] + 14
         block_detect_rightx = self.right_point_source[0] - 100
         if block_detect_rightx <= block_detect_leftx:
+            debug_print("锥桶检测区域异常，跳过本帧检测")
             return False
 
         try:
