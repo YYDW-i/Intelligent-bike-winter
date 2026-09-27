@@ -81,12 +81,78 @@ class BikeTaskTests(unittest.TestCase):
         bike.img_size = (640, 480)
         bike.dynamic_center_x = 320
         bike.bike_args = SimpleNamespace(find_current_x_delta_x=160)
+        bike.state = bike_task.State.center
+        bike.task = bike_task.TASK_TRAFFIC_LIGHT
+        bike.y = 160
+        bike.y1 = 150
+        bike.bottom_y = 440
         bike.leftx_mean = 180
         bike.rightx_mean = 460
+        bike.left_fit = None
+        bike.right_fit = None
+        bike.left_fit_valid = False
+        bike.right_fit_valid = False
+        bike.left_fit_residual = None
+        bike.right_fit_residual = None
+        bike.left_fit_y_range = None
+        bike.right_fit_y_range = None
+        bike.left_fit_missed_frames = 0
+        bike.right_fit_missed_frames = 0
+        bike.lane_width_px = None
+        bike.lane_pair_valid = False
         bike.left_detect_sign = 0
         bike.right_detect_sign = 0
+        bike.double_line_sign = 0
+        bike.left_point_source = None
+        bike.right_point_source = None
+        bike.catch_point_source = None
+        bike.dynamic_shift_x = 0
+        bike.bottom_dis = 0
+        bike.x_mean = None
+        bike.x_mean1 = None
+        bike.x_error = None
+        bike.last_x_error = None
+        bike.x_error1 = 0
+        bike.x_error_last = 100
+        bike.error_flag = 0
+        bike.control_target_valid = False
+        bike.last_control_mode = None
+        bike.record_flag = 0
+        bike.error_x_save_list = []
+        bike.leftx_mean_list = []
+        bike.rightx_mean_list = []
+        bike.avoidance_state_just_entered = False
         bike.waiting_for_green = False
+        bike.wait_green_time = -1
+        bike.detect_stop_line_flag = 0
+        bike.detect_stop_line_current_time = 0
+        bike.detect_stop_line_time = 5
         return bike
+
+    @staticmethod
+    def add_vertical_lane(edges, x, x_offsets=(0,)):
+        for x_offset in x_offsets:
+            edges[:, x + x_offset] = 255
+
+    def test_init_initializes_lane_validity_and_control_state(self):
+        fake_serial = _SerialRecorder()
+        with (
+            patch.object(bike_task, "KMeans", return_value=SimpleNamespace()),
+            patch.object(bike_task.Bike_class, "get_warp_M"),
+            patch.object(bike_task.serial, "Serial", return_value=fake_serial),
+        ):
+            bike = bike_task.Bike_class()
+
+        self.assertFalse(bike.left_fit_valid)
+        self.assertFalse(bike.right_fit_valid)
+        self.assertIsNone(bike.lane_width_px)
+        self.assertIsNone(bike.left_fit_residual)
+        self.assertIsNone(bike.right_fit_residual)
+        self.assertIsNone(bike.left_fit_y_range)
+        self.assertIsNone(bike.right_fit_y_range)
+        self.assertEqual(bike.left_fit_missed_frames, 0)
+        self.assertEqual(bike.right_fit_missed_frames, 0)
+        self.assertFalse(bike.control_target_valid)
 
     def test_find_current_x_uses_bottom_and_rejects_empty_regions(self):
         bike = self.make_bike()
@@ -101,6 +167,78 @@ class BikeTaskTests(unittest.TestCase):
         self.assertTrue(bike.img_find_current_x())
         self.assertLessEqual(abs(bike.leftx_mean - 200), 2)
         self.assertLessEqual(abs(bike.rightx_mean - 420), 2)
+
+    def test_hough_candidate_selection_uses_fit_then_mean_then_median(self):
+        bike = self.make_bike()
+
+        selected = bike._select_hough_x(
+            [120, 205, 280],
+            np.array([0.0, 0.0, 200.0]),
+            150,
+        )
+        self.assertEqual(selected, 205)
+
+        selected = bike._select_hough_x(
+            [120, 205, 280],
+            np.array([np.nan, 0.0, 0.0]),
+            190,
+        )
+        self.assertEqual(selected, 205)
+
+        selected = bike._select_hough_x([100, 130, 290], None, 0)
+        self.assertEqual(selected, 130)
+        self.assertEqual(bike._select_hough_x([177], None, 0), 177)
+
+    def test_hough_filter_uses_historical_fit_instead_of_candidate_mean(self):
+        bike = self.make_bike()
+        bike.double_line_sign = 0
+        bike.line_points_x = [120, 205, 280]
+        bike.left_line_x = []
+        bike.right_line_x = []
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.warp_img = None
+
+        self.assertTrue(bike.img_HoughLines_filter())
+        self.assertEqual(bike.leftx_mean, 205)
+        self.assertEqual(bike.left_detect_sign, 1)
+
+    def test_sliding_window_exception_rolls_back_partial_fit_update(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        self.add_vertical_lane(bike.edges, 200)
+        self.add_vertical_lane(bike.edges, 440)
+        bike.leftx_mean = 200
+        bike.rightx_mean = 440
+        bike.left_fit = np.array([0.0, 0.0, 198.0])
+        bike.right_fit = np.array([0.0, 0.0, 442.0])
+        bike.left_point_source = (198, 160)
+        bike.right_point_source = (442, 160)
+        bike.lane_width_px = 244.0
+        previous_left_fit = bike.left_fit.copy()
+        previous_right_fit = bike.right_fit.copy()
+
+        calls = 0
+
+        def fail_on_right_lane(point):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("逆透视失败")
+            return point
+
+        bike.point_reverse_perspective = fail_on_right_lane
+
+        self.assertFalse(bike.img_swap_windows())
+
+        np.testing.assert_array_equal(bike.left_fit, previous_left_fit)
+        np.testing.assert_array_equal(bike.right_fit, previous_right_fit)
+        self.assertEqual(bike.left_point_source, (198, 160))
+        self.assertEqual(bike.right_point_source, (442, 160))
+        self.assertEqual(bike.lane_width_px, 244.0)
+        self.assertFalse(bike.left_fit_valid)
+        self.assertFalse(bike.right_fit_valid)
+        self.assertEqual(bike.error_flag, 1)
 
     def test_hough_filter_leaves_final_error_decision_to_sliding_windows(self):
         bike = self.make_bike()
@@ -118,7 +256,7 @@ class BikeTaskTests(unittest.TestCase):
         self.assertEqual(bike.left_detect_sign, 1)
         self.assertEqual(bike.right_detect_sign, 0)
 
-    def test_sliding_windows_keeps_previous_fit_when_one_side_is_missing(self):
+    def test_sliding_windows_keeps_stale_fit_but_marks_missing_side_invalid(self):
         bike = self.make_bike()
         bike.state = bike_task.State.center
         bike.task = 0
@@ -129,6 +267,8 @@ class BikeTaskTests(unittest.TestCase):
         bike.rightx_mean = 420
         bike.left_fit = None
         bike.right_fit = np.array([0.0, 0.0, 420.0])
+        bike.right_fit_valid = True
+        bike.lane_width_px = 220.0
         previous_right_fit = bike.right_fit.copy()
         bike.left_point_source = None
         bike.right_point_source = (420, 160)
@@ -138,6 +278,102 @@ class BikeTaskTests(unittest.TestCase):
         self.assertTrue(bike.img_swap_windows())
         self.assertEqual(bike.error_flag, 0)
         self.assertIsNotNone(bike.left_fit)
+        self.assertTrue(bike.left_fit_valid)
+        self.assertFalse(bike.right_fit_valid)
+        self.assertEqual(bike.right_fit_missed_frames, 1)
+        np.testing.assert_array_equal(bike.right_fit, previous_right_fit)
+
+    def test_sliding_windows_rejects_local_noise_and_preserves_history(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.left
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.edges[420:450, 200] = 255
+        bike.leftx_mean = 200
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.left_fit_valid = True
+        bike.left_fit_missed_frames = 0
+        previous_left_fit = bike.left_fit.copy()
+        bike.point_reverse_perspective = lambda point: point
+
+        self.assertFalse(bike.img_swap_windows())
+        self.assertTrue(bike.error_flag)
+        self.assertFalse(bike.left_fit_valid)
+        self.assertEqual(bike.left_fit_missed_frames, 1)
+        np.testing.assert_array_equal(bike.left_fit, previous_left_fit)
+
+    def test_sliding_windows_rejects_implausible_one_frame_jump(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.left
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        self.add_vertical_lane(bike.edges, 280)
+        bike.leftx_mean = 280
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.left_fit_valid = True
+        previous_left_fit = bike.left_fit.copy()
+        bike.point_reverse_perspective = lambda point: point
+
+        self.assertFalse(bike.img_swap_windows())
+        self.assertFalse(bike.left_fit_valid)
+        np.testing.assert_array_equal(bike.left_fit, previous_left_fit)
+
+    def test_sliding_windows_rejects_jump_after_one_missing_frame(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.left
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.leftx_mean = 200
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.left_fit_valid = True
+        previous_left_fit = bike.left_fit.copy()
+        bike.point_reverse_perspective = lambda point: point
+
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.edges[420:450, 200] = 255
+        self.assertFalse(bike.img_swap_windows())
+        self.assertEqual(bike.left_fit_missed_frames, 1)
+
+        bike.edges.fill(0)
+        self.add_vertical_lane(bike.edges, 280)
+        bike.leftx_mean = 280
+        self.assertFalse(bike.img_swap_windows())
+        self.assertFalse(bike.left_fit_valid)
+        self.assertEqual(bike.left_fit_missed_frames, 2)
+        np.testing.assert_array_equal(bike.left_fit, previous_left_fit)
+
+    def test_sliding_window_recentering_uses_median_against_outliers(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.left
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        self.add_vertical_lane(bike.edges, 200, (-1, 0, 1, 30))
+        bike.leftx_mean = 200
+        bike.point_reverse_perspective = lambda point: point
+
+        self.assertTrue(bike.img_swap_windows())
+        self.assertTrue(bike.left_fit_valid)
+        self.assertEqual(int(bike.leftx_mean), 200)
+        self.assertIsNotNone(bike.left_fit_residual)
+        self.assertEqual(bike.left_fit_y_range, (0, 479))
+
+    def test_sliding_window_quality_checks_are_symmetric_for_right_lane(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.right
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        self.add_vertical_lane(bike.edges, 440)
+        bike.rightx_mean = 440
+        bike.point_reverse_perspective = lambda point: point
+
+        self.assertTrue(bike.img_swap_windows())
+        self.assertTrue(bike.right_fit_valid)
+        previous_right_fit = bike.right_fit.copy()
+
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        bike.edges[420:450, 440] = 255
+        bike.rightx_mean = 440
+        self.assertFalse(bike.img_swap_windows())
+        self.assertFalse(bike.right_fit_valid)
         np.testing.assert_array_equal(bike.right_fit, previous_right_fit)
 
     def test_sliding_windows_fails_when_center_has_no_usable_fit(self):
@@ -154,6 +390,249 @@ class BikeTaskTests(unittest.TestCase):
         self.assertFalse(bike.img_swap_windows())
         self.assertEqual(bike.error_flag, 1)
 
+    def test_lane_width_updates_only_from_plausible_current_pair(self):
+        bike = self.make_bike()
+        bike.left_fit_valid = True
+        bike.right_fit_valid = True
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.right_fit = np.array([0.0, 0.0, 440.0])
+
+        self.assertTrue(bike._update_lane_width(35))
+        self.assertEqual(bike.lane_width_px, 240.0)
+
+        bike.right_fit = np.array([0.0, 0.0, 100.0])
+        self.assertFalse(bike._update_lane_width(35))
+        self.assertEqual(bike.lane_width_px, 240.0)
+
+        bike.right_fit = np.array([0.0, 0.0, 600.0])
+        self.assertFalse(bike._update_lane_width(35))
+        self.assertEqual(bike.lane_width_px, 240.0)
+
+        # 三个控制高度的中位宽度仍接近历史值，但离散过大时也必须拒绝。
+        bike.lane_width_px = 220.0
+        bike.right_fit = np.polyfit(
+            [bike.y1, bike.y, bike.bottom_y],
+            [380.0, 420.0, 500.0],
+            2,
+        )
+        self.assertFalse(bike._update_lane_width(35))
+        self.assertEqual(bike.lane_width_px, 220.0)
+
+    def test_rejected_lane_pair_rolls_back_both_histories(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.edges = np.zeros((480, 640), dtype=np.uint8)
+        self.add_vertical_lane(bike.edges, 250)
+        self.add_vertical_lane(bike.edges, 390)
+        bike.leftx_mean = 250
+        bike.rightx_mean = 390
+        bike.left_fit = np.array([0.0, 0.0, 205.0])
+        bike.right_fit = np.array([0.0, 0.0, 440.0])
+        bike.left_fit_valid = False
+        bike.right_fit_valid = False
+        bike.left_fit_missed_frames = 8
+        bike.right_fit_missed_frames = 8
+        bike.lane_width_px = 235.0
+        bike.left_point_source = (205, 160)
+        bike.right_point_source = (440, 160)
+        previous_left_fit = bike.left_fit.copy()
+        previous_right_fit = bike.right_fit.copy()
+        previous_left_point = bike.left_point_source
+        previous_right_point = bike.right_point_source
+        bike.point_reverse_perspective = lambda point: (
+            int(point[0]),
+            int(point[1]),
+        )
+
+        self.assertFalse(bike.img_swap_windows())
+
+        self.assertFalse(bike.lane_pair_valid)
+        self.assertFalse(bike.left_fit_valid)
+        self.assertFalse(bike.right_fit_valid)
+        self.assertEqual(bike.left_fit_missed_frames, 9)
+        self.assertEqual(bike.right_fit_missed_frames, 9)
+        self.assertEqual(bike.error_flag, 1)
+        np.testing.assert_array_equal(bike.left_fit, previous_left_fit)
+        np.testing.assert_array_equal(bike.right_fit, previous_right_fit)
+        self.assertEqual(bike.left_point_source, previous_left_point)
+        self.assertEqual(bike.right_point_source, previous_right_point)
+        self.assertEqual(bike.lane_width_px, 235.0)
+
+        # 下一帧Hough必须参考回滚后的x=205，而不是被拒绝的新fit x=255。
+        bike.line_points_x = [205, 255]
+        bike.left_line_x = []
+        bike.right_line_x = []
+        bike.warp_img = None
+        self.assertTrue(bike.img_HoughLines_filter())
+        self.assertEqual(bike.leftx_mean, 205)
+
+    def test_center_control_uses_only_current_valid_lanes(self):
+        cases = (
+            (
+                "double",
+                np.array([0.0, 0.0, 200.0]),
+                np.array([0.0, 0.0, 440.0]),
+                True,
+                True,
+                True,
+            ),
+            (
+                "left_only",
+                np.array([0.0, 0.0, 200.0]),
+                np.array([0.0, 0.0, 600.0]),
+                True,
+                False,
+                False,
+            ),
+            (
+                "right_only",
+                np.array([0.0, 0.0, 20.0]),
+                np.array([0.0, 0.0, 440.0]),
+                False,
+                True,
+                False,
+            ),
+        )
+        for name, left_fit, right_fit, left_valid, right_valid, pair_valid in cases:
+            with self.subTest(name=name):
+                bike = self.make_bike()
+                bike.state = bike_task.State.center
+                bike.left_fit = left_fit
+                bike.right_fit = right_fit
+                bike.left_fit_valid = left_valid
+                bike.right_fit_valid = right_valid
+                bike.lane_pair_valid = pair_valid
+                bike.lane_width_px = 240.0
+                bike.point_reverse_perspective = lambda point: point
+
+                with patch.object(bike_task, "debug_print"):
+                    self.assertTrue(bike.img_get_error_x())
+
+                self.assertTrue(bike.control_target_valid)
+                self.assertEqual(bike.error_flag, 0)
+                self.assertAlmostEqual(bike.x_mean1, 320.0)
+                self.assertAlmostEqual(bike.x_error, 0.0)
+
+    def test_center_single_lane_without_width_has_no_control_target(self):
+        bike = self.make_bike()
+        bike.state = bike_task.State.center
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.right_fit = np.array([0.0, 0.0, 600.0])
+        bike.left_fit_valid = True
+        bike.right_fit_valid = False
+        bike.lane_width_px = None
+        bike.point_reverse_perspective = lambda point: point
+
+        with patch.object(bike_task, "debug_print"):
+            self.assertFalse(bike.img_get_error_x())
+
+        self.assertEqual(bike.error_flag, 1)
+        self.assertFalse(bike.control_target_valid)
+        self.assertIsNone(bike.x_mean1)
+        self.assertIsNone(bike.x_error)
+
+    def test_obstacle_switch_initializes_continuous_offset_and_resets_phase(self):
+        cases = (
+            (20, bike_task.State.left, bike_task.State.right),
+            (245, bike_task.State.right, bike_task.State.left),
+        )
+        for block_x, detected_side, follow_state in cases:
+            with self.subTest(follow_state=follow_state):
+                bike = self.make_bike()
+                bike.task = bike_task.TASK_OBSTACLE
+                bike.state = bike_task.State.center
+                bike.img = np.zeros((480, 640, 3), dtype=np.uint8)
+                bike.left_point_source = (100, 180)
+                bike.right_point_source = (500, 180)
+                bike.leftx_mean = 200
+                bike.rightx_mean = 440
+                bike.left_fit = np.array([0.0, 0.0, 200.0])
+                bike.right_fit = np.array([0.0, 0.0, 440.0])
+                bike.left_fit_valid = True
+                bike.right_fit_valid = True
+                bike.lane_pair_valid = True
+                bike.lane_width_px = 240.0
+                bike.control_target_valid = True
+                bike.bike_args = SimpleNamespace(
+                    block_detect_y=180,
+                    block_detect_delta_y=80,
+                    block_h_upper=20,
+                    blue_low=np.array([90, 120, 70]),
+                    blue_upper=np.array([125, 255, 255]),
+                    shifted_x=17,
+                    block_avoid_data=b"slow",
+                )
+                bike.block_detect_times = 0
+                bike.last_block_state = detected_side
+                bike.catch_block_times = 1
+                bike.skip_block_nums = 1
+                bike.followlanes_only = 1
+                bike.skip_frame_times = 31
+                bike.side_rest_start_flag = 1
+                bike.side_rest_time = 27
+                bike.ser = _SerialRecorder()
+
+                blue_mask = np.zeros((80, 286), dtype=np.uint8)
+                blue_mask[10:40, block_x:block_x + 20] = 255
+                contour = object()
+                with (
+                    patch.object(
+                        bike_task.cv2,
+                        "cvtColor",
+                        return_value=blue_mask,
+                        create=True,
+                    ),
+                    patch.object(bike_task.cv2, "inRange", return_value=blue_mask, create=True),
+                    patch.object(
+                        bike_task.cv2,
+                        "findContours",
+                        return_value=([contour], None),
+                        create=True,
+                    ),
+                    patch.object(
+                        bike_task.cv2,
+                        "boundingRect",
+                        return_value=(block_x, 10, 20, 30),
+                        create=True,
+                    ),
+                    patch.object(bike_task.cv2, "RETR_EXTERNAL", 0, create=True),
+                    patch.object(bike_task.cv2, "CHAIN_APPROX_SIMPLE", 0, create=True),
+                    patch.object(bike_task, "debug_print"),
+                ):
+                    self.assertTrue(bike.detect_block_task())
+
+                self.assertEqual(bike.state, follow_state)
+                self.assertEqual(bike.skip_frame_times, 0)
+                self.assertEqual(bike.side_rest_start_flag, 0)
+                self.assertEqual(bike.side_rest_time, 0)
+                self.assertGreater(bike.dynamic_shift_x, 0)
+                self.assertEqual(
+                    bike.bike_args.shifted_x + bike.dynamic_shift_x,
+                    bike.to_center_x,
+                )
+                initial_dynamic_shift = bike.dynamic_shift_x
+                self.assertTrue(bike.avoidance_state_just_entered)
+                bike.img_transition_line_task()
+                self.assertFalse(bike.avoidance_state_just_entered)
+                self.assertEqual(bike.skip_frame_times, 0)
+                self.assertEqual(bike.dynamic_shift_x, initial_dynamic_shift)
+
+    def test_obstacle_transition_freezes_when_control_target_is_invalid(self):
+        bike = self.make_bike()
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.state = bike_task.State.left
+        bike.control_target_valid = False
+        bike.avoidance_state_just_entered = False
+        bike.skip_frame_times = 12
+        bike.dynamic_shift_x = 80
+        bike.side_rest_start_flag = 0
+
+        bike.img_transition_line_task()
+
+        self.assertEqual(bike.skip_frame_times, 12)
+        self.assertEqual(bike.dynamic_shift_x, 80)
+
     def test_task_numbers_follow_competition_order(self):
         self.assertEqual(
             (
@@ -167,7 +646,7 @@ class BikeTaskTests(unittest.TestCase):
             tuple(range(6)),
         )
 
-    def test_traffic_light_stops_on_red_and_starts_on_green(self):
+    def test_traffic_light_stops_on_red_and_uses_ten_second_start_fallback(self):
         bike = self.make_bike()
         bike.task = bike_task.TASK_TRAFFIC_LIGHT
         bike.ser = _SerialRecorder()
@@ -181,14 +660,20 @@ class BikeTaskTests(unittest.TestCase):
         bike.img_traffic_light_detect = lambda: bike_task.TRAFFIC_LIGHT_RED
 
         self.assertFalse(bike.traffic_light_detect_task())
-        self.assertTrue(bike.traffic_light_detect_task())
+        with patch.object(bike_task.time, "monotonic", return_value=100.0):
+            self.assertTrue(bike.traffic_light_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_TRAFFIC_LIGHT)
         self.assertTrue(bike.waiting_for_green)
         self.assertEqual(bike.ser.writes, [b"stop"])
 
         bike.img_traffic_light_detect = lambda: bike_task.TRAFFIC_LIGHT_GREEN
-        self.assertFalse(bike.traffic_light_detect_task())
-        self.assertTrue(bike.traffic_light_detect_task())
+        with patch.object(bike_task.time, "monotonic", return_value=105.0):
+            self.assertTrue(bike.traffic_light_detect_task())
+        self.assertEqual(bike.task, bike_task.TASK_TRAFFIC_LIGHT)
+        self.assertEqual(bike.ser.writes, [b"stop"])
+
+        with patch.object(bike_task.time, "monotonic", return_value=111.0):
+            self.assertTrue(bike.traffic_light_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_OBSTACLE)
         self.assertFalse(bike.waiting_for_green)
         self.assertEqual(bike.ser.writes, [b"stop", b"start"])
@@ -198,11 +683,70 @@ class BikeTaskTests(unittest.TestCase):
         bike.task = bike_task.TASK_TRAFFIC_LIGHT
         bike.waiting_for_green = True
         bike.error_flag = 0
+        bike.control_target_valid = True
+        bike.x_error = 0
         bike.ser = _SerialRecorder()
 
         bike.serial_send_x()
 
         self.assertEqual(bike.ser.writes, [])
+
+    def test_steering_packet_is_suppressed_for_invalid_current_target(self):
+        bike = self.make_bike()
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.error_flag = 0
+        bike.control_target_valid = False
+        bike.x_error = 25
+        bike.followlanes_only = 1
+        bike.ser = _SerialRecorder()
+
+        self.assertFalse(bike.serial_send_x())
+
+        self.assertEqual(bike.ser.writes, [])
+        self.assertEqual(bike.x_error1, 0)
+
+    def test_steering_packet_preserves_gains_limits_and_wire_format(self):
+        cases = (
+            ("normal_negative", 10, 1, -18, b"\xA5\x00\xFF\xEE"),
+            ("normal_positive", -10, 1, 20, b"\xA5\x00\x00\x14"),
+            ("avoidance_gain", 10, 0, -20, b"\xA5\x00\xFF\xEC"),
+            ("negative_limit", 1000, 1, -60, b"\xA5\x00\xFF\xC4"),
+            ("positive_limit", -1000, 1, 50, b"\xA5\x00\x00\x32"),
+        )
+        for name, x_error, followlanes_only, expected_value, expected_packet in cases:
+            with self.subTest(name=name):
+                bike = self.make_bike()
+                bike.task = bike_task.TASK_OBSTACLE
+                bike.error_flag = 0
+                bike.control_target_valid = True
+                bike.x_error = x_error
+                bike.x_error_last = 100
+                bike.followlanes_only = followlanes_only
+                bike.ser = _SerialRecorder()
+
+                self.assertTrue(bike.serial_send_x())
+
+                self.assertEqual(bike.x_error1, expected_value)
+                self.assertEqual(bike.ser.writes, [expected_packet])
+
+    def test_steering_change_is_limited_to_five_per_frame(self):
+        bike = self.make_bike()
+        bike.task = bike_task.TASK_OBSTACLE
+        bike.error_flag = 0
+        bike.control_target_valid = True
+        bike.followlanes_only = 1
+        bike.x_error_last = 0
+        bike.ser = _SerialRecorder()
+
+        bike.x_error = 1000
+        self.assertTrue(bike.serial_send_x())
+        self.assertEqual(bike.x_error1, -5)
+        self.assertEqual(bike.ser.writes[-1], b"\xA5\x00\xFF\xFB")
+
+        bike.x_error = -1000
+        self.assertTrue(bike.serial_send_x())
+        self.assertEqual(bike.x_error1, 0)
+        self.assertEqual(bike.ser.writes[-1], b"\xA5\x00\x00\x00")
 
     def test_steering_packet_exists_in_every_moving_task(self):
         moving_tasks = (
@@ -217,6 +761,7 @@ class BikeTaskTests(unittest.TestCase):
                 bike = self.make_bike()
                 bike.task = task
                 bike.error_flag = 0
+                bike.control_target_valid = True
                 bike.x_error = 0
                 bike.x_error_last = 100
                 bike.followlanes_only = 1
@@ -226,7 +771,7 @@ class BikeTaskTests(unittest.TestCase):
 
                 self.assertEqual(len(bike.ser.writes), 1)
 
-    def test_speed_bump_slows_then_accelerates_after_ten_seconds(self):
+    def test_speed_bump_skips_slow_then_speeds_up_and_stops_after_delay(self):
         bike = self.make_bike()
         bike.task = bike_task.TASK_SPEED_BUMP
         bike.ser = _SerialRecorder()
@@ -244,25 +789,31 @@ class BikeTaskTests(unittest.TestCase):
         with patch.object(bike_task.time, "monotonic", return_value=100.0):
             self.assertTrue(bike.speed_bump_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_SPRINT)
-        self.assertEqual(bike.ser.writes, [b"slow"])
+        self.assertEqual(bike.ser.writes, [])
         self.assertFalse(bike.stop_line_detect_task())
-        self.assertEqual(bike.ser.writes, [b"slow"])
+        self.assertEqual(bike.ser.writes, [])
 
         bike.img_yellow_line_detect = lambda: False
         with patch.object(bike_task.time, "monotonic", return_value=109.9):
             self.assertFalse(bike.speed_bump_recovery_task())
         self.assertEqual(bike.wait_speed_bump_clear_flag, 0)
-        self.assertEqual(bike.ser.writes, [b"slow"])
+        self.assertEqual(bike.ser.writes, [])
 
         with patch.object(bike_task.time, "monotonic", return_value=110.0):
             self.assertTrue(bike.speed_bump_recovery_task())
         self.assertEqual(bike.task, bike_task.TASK_STOP_LINE)
-        self.assertEqual(bike.ser.writes, [b"slow", b"speed"])
+        self.assertEqual(bike.ser.writes, [b"speed"])
 
         bike.img_yellow_line_detect = lambda: True
-        self.assertTrue(bike.stop_line_detect_task())
+        with patch.object(bike_task.time, "monotonic", return_value=200.0):
+            self.assertFalse(bike.stop_line_detect_task())
+        bike.img_yellow_line_detect = lambda: False
+        with patch.object(bike_task.time, "monotonic", return_value=204.9):
+            self.assertFalse(bike.stop_line_detect_task())
+        with patch.object(bike_task.time, "monotonic", return_value=205.0):
+            self.assertTrue(bike.stop_line_detect_task())
         self.assertEqual(bike.task, bike_task.TASK_FINISHED)
-        self.assertEqual(bike.ser.writes, [b"slow", b"speed", b"stop"])
+        self.assertEqual(bike.ser.writes, [b"speed", b"stop"])
 
     def test_main_delays_stop_line_check_until_frame_after_speedup(self):
         bike = self.make_bike()
@@ -288,6 +839,70 @@ class BikeTaskTests(unittest.TestCase):
 
         self.assertEqual(calls, ["speedup"])
 
+    def test_main_invalidates_current_target_when_camera_frame_is_missing(self):
+        bike = self.make_bike()
+        bike.left_fit_valid = True
+        bike.right_fit_valid = True
+        bike.lane_pair_valid = True
+        bike.control_target_valid = True
+        bike.x_mean = 320.0
+        bike.x_mean1 = 320.0
+        bike.x_error = 0.0
+        bike.last_control_mode = "center_double"
+        fake_cap = SimpleNamespace(read=lambda: (False, None))
+
+        with (
+            patch.object(bike_task, "cap", fake_cap),
+            patch.object(bike_task, "debug_print"),
+        ):
+            self.assertFalse(bike.main_task())
+
+        self.assertFalse(bike.left_fit_valid)
+        self.assertFalse(bike.right_fit_valid)
+        self.assertFalse(bike.lane_pair_valid)
+        self.assertFalse(bike.control_target_valid)
+        self.assertEqual(bike.error_flag, 1)
+        self.assertIsNone(bike.x_mean)
+        self.assertIsNone(bike.x_mean1)
+        self.assertIsNone(bike.x_error)
+
+    def test_debug_views_draw_only_current_observed_range_on_copy(self):
+        bike = self.make_bike()
+        bike.img = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.warp_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.warp_img[20, 30] = [7, 8, 9]
+        bike.edges = np.zeros((480, 640, 3), dtype=np.uint8)
+        original_warp = bike.warp_img.copy()
+        bike.left_fit = np.array([0.0, 0.0, 200.0])
+        bike.left_fit_valid = True
+        bike.left_fit_y_range = (100, 300)
+        bike.right_fit = np.array([0.0, 0.0, 440.0])
+        bike.right_fit_valid = False
+        bike.right_fit_y_range = (0, 479)
+        drawn_point_sets = []
+
+        def capture_polylines(frame, point_sets, *args, **kwargs):
+            drawn_point_sets.extend(np.array(points).copy() for points in point_sets)
+            return frame
+
+        with (
+            patch.object(
+                bike_task.cv2,
+                "resize",
+                side_effect=lambda frame, size: frame.copy(),
+                create=True,
+            ),
+            patch.object(bike_task.cv2, "polylines", side_effect=capture_polylines),
+        ):
+            _, warp_debug, _ = bike.build_debug_views()
+
+        self.assertEqual(len(drawn_point_sets), 1)
+        drawn_points = drawn_point_sets[0].reshape(-1, 2)
+        self.assertGreaterEqual(int(drawn_points[:, 1].min()), 100)
+        self.assertLessEqual(int(drawn_points[:, 1].max()), 300)
+        np.testing.assert_array_equal(bike.warp_img, original_warp)
+        self.assertIsNot(warp_debug, bike.warp_img)
+
     def test_debug_stream_binds_only_to_loopback(self):
         bike = self.make_bike()
         bike.img = None
@@ -298,7 +913,16 @@ class BikeTaskTests(unittest.TestCase):
         bike.state = bike_task.State.center
         bike.task = 0
         bike.error_flag = 0
-        bike.x_error = 0
+        bike.left_fit_valid = True
+        bike.right_fit_valid = False
+        bike.lane_width_px = 220.0
+        bike.left_fit_residual = 1.25
+        bike.right_fit_residual = None
+        bike.left_fit_y_range = (60, 479)
+        bike.right_fit_y_range = None
+        bike.x_mean1 = 315.0
+        bike.x_error = -5.0
+        bike.control_target_valid = True
         bike.x_error1 = -12
         bike.debug_stream_server = None
         bike.debug_stream_thread = None
@@ -342,6 +966,14 @@ class BikeTaskTests(unittest.TestCase):
             self.assertEqual(telemetry["perspective_api"], 1)
             self.assertEqual(telemetry["stream_frame_id"], 0)
             self.assertIsNone(telemetry["stream_frame_age_ms"])
+            self.assertTrue(telemetry["left_fit_valid"])
+            self.assertFalse(telemetry["right_fit_valid"])
+            self.assertEqual(telemetry["lane_width_px"], 220.0)
+            self.assertEqual(telemetry["left_fit_residual"], 1.25)
+            self.assertIsNone(telemetry["right_fit_residual"])
+            self.assertEqual(telemetry["x_mean1"], 315.0)
+            self.assertEqual(telemetry["x_error"], -5.0)
+            self.assertTrue(telemetry["control_target_valid"])
 
             with urlopen(f"http://127.0.0.1:{port}/logs?after=0", timeout=2) as response:
                 logs = json.loads(response.read().decode("utf-8"))
