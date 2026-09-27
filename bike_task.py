@@ -197,6 +197,7 @@ class Bike_class:
         self.block_detect_times = 0
         self.side_rest_start_flag = 0
         self.side_rest_time = 0
+        self.avoidance_state_just_entered = False
 
         # 红绿灯与黄色横线状态
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
@@ -422,12 +423,13 @@ class Bike_class:
         ):
             return None, residual, None
 
-        # 仅与紧邻的上一有效帧比较；长期失配后的重捕获不受陈旧fit锁死。
-        if previous_fit is not None and missed_frames == 0:
+        # 短期丢帧后仍与最后一次可信fit比较；连续失配达到现有滑窗数后
+        # 才解除陈旧历史的约束，避免永久锁死真实的重新捕获。
+        if previous_fit is not None and missed_frames < nwindows:
             previous_x = np.polyval(previous_fit, sample_y)
             if (
                 np.isfinite(previous_x).all()
-                and np.max(np.abs(sample_x - previous_x)) > margin * 2
+                and np.max(np.abs(sample_x - previous_x)) > margin
             ):
                 return None, residual, None
 
@@ -447,6 +449,7 @@ class Bike_class:
             not np.isfinite(widths).all()
             or np.any(widths <= margin * 2)
             or np.any(widths >= self.img_size[0])
+            or np.ptp(widths) > margin * 2
         ):
             return False
 
@@ -459,6 +462,26 @@ class Bike_class:
 
         self.lane_width_px = candidate_width
         return True
+
+    def _invalidate_lane_observation(self):
+        """粗定位失败时让当前帧失效，同时保留历史fit供后续重捕获。"""
+        previous_valid = (self.left_fit_valid, self.right_fit_valid)
+        self.left_fit_valid = False
+        self.right_fit_valid = False
+        self.left_fit_residual = None
+        self.right_fit_residual = None
+        self.left_fit_y_range = None
+        self.right_fit_y_range = None
+        self.lane_pair_valid = False
+        self.control_target_valid = False
+        self.left_fit_missed_frames += 1
+        self.right_fit_missed_frames += 1
+        self.error_flag = 1
+        if previous_valid != (False, False):
+            debug_print(
+                "车道拟合有效性变化: left=False, right=False, "
+                f"state={self.state}, task={self.task}"
+            )
 
     def img_preprocess(self):
         """生成用于巡线的鸟瞰图和边缘图，并屏蔽蓝色锥桶区域。"""
@@ -539,7 +562,7 @@ class Bike_class:
         edges = cv2.bitwise_and(edges, edges, mask=blue_mask_white)
         edges = cv2.dilate(edges, kernel, iterations=2)
 
-        # 只保留鸟瞰图中央x=160～480的巡线区域。
+        # 只保留当前现场标定的鸟瞰图巡线区域。
         edges_mask = np.zeros((self.img_size[1], self.img_size[0]), dtype=np.uint8)
         cv2.rectangle(edges_mask, (80, 0), (580, 480), 255, thickness=cv2.FILLED)
         self.edges = cv2.bitwise_and(edges, edges, mask=edges_mask)
@@ -653,6 +676,15 @@ class Bike_class:
         previous_right_valid = self.right_fit_valid
         previous_left_missed = self.left_fit_missed_frames
         previous_right_missed = self.right_fit_missed_frames
+        previous_left_fit = (
+            None if self.left_fit is None else np.copy(self.left_fit)
+        )
+        previous_right_fit = (
+            None if self.right_fit is None else np.copy(self.right_fit)
+        )
+        previous_left_point_source = self.left_point_source
+        previous_right_point_source = self.right_point_source
+        previous_lane_width_px = self.lane_width_px
 
         # 每帧重新证明有效性；历史fit本身保留，只用于定位与短期恢复。
         self.left_fit_valid = False
@@ -785,6 +817,21 @@ class Bike_class:
                     )
 
             self.lane_pair_valid = self._update_lane_width(margin)
+            if (
+                self.left_fit_valid
+                and self.right_fit_valid
+                and not self.lane_pair_valid
+            ):
+                # 当前双线宽度不可信时无法判断哪侧有误，两侧都不写入历史。
+                # 否则被拒绝的坏fit可能在下一帧以“历史fit”身份重新参与控制。
+                self.left_fit = previous_left_fit
+                self.right_fit = previous_right_fit
+                self.left_point_source = previous_left_point_source
+                self.right_point_source = previous_right_point_source
+                self.left_fit_valid = False
+                self.right_fit_valid = False
+                self.left_fit_y_range = None
+                self.right_fit_y_range = None
 
             if self.state == State.center:
                 if self.left_fit_valid and self.right_fit_valid:
@@ -822,8 +869,18 @@ class Bike_class:
                 )
             return tracing_available
         except Exception as e:
+            # 本帧任一步骤异常都视为整次观测失败，避免半更新fit污染历史。
+            self.left_fit = previous_left_fit
+            self.right_fit = previous_right_fit
+            self.left_point_source = previous_left_point_source
+            self.right_point_source = previous_right_point_source
+            self.lane_width_px = previous_lane_width_px
             self.left_fit_valid = False
             self.right_fit_valid = False
+            self.left_fit_residual = None
+            self.right_fit_residual = None
+            self.left_fit_y_range = None
+            self.right_fit_y_range = None
             self.lane_pair_valid = False
             self.control_target_valid = False
             self.left_fit_missed_frames = previous_left_missed + 1
@@ -838,88 +895,146 @@ class Bike_class:
 
     def img_get_error_x(self):
         """根据当前跟线状态生成目标轨迹，并计算横向控制误差。"""
-        if self.error_flag != 1:
-            try:
-                if self.state in (State.left, State.left_to_center):
-                    shifted_left_fit = np.copy(self.left_fit)
-                    shifted_left_fit[2] += (
-                        self.bike_args.shifted_x + self.dynamic_shift_x
-                    )
-                    self.x_mean = (
-                        shifted_left_fit[0] * self.y ** 2
-                        + shifted_left_fit[1] * self.y
-                        + shifted_left_fit[2]
-                    )
-                    self.x_mean1 = (
-                        shifted_left_fit[0] * self.y1 ** 2
-                        + shifted_left_fit[1] * self.y1
-                        + shifted_left_fit[2]
-                    )
-                    bottomx = (
-                        shifted_left_fit[0] * self.bottom_y ** 2
-                        + shifted_left_fit[1] * self.bottom_y
-                        + shifted_left_fit[2]
-                    )
-                    self.bottom_dis = 320 - bottomx
-                    debug_print("左侧或者左线向中线过渡")
-                elif self.state in (State.right, State.right_to_center):
-                    shifted_right_fit = np.copy(self.right_fit)
-                    shifted_right_fit[2] -= (
-                        self.bike_args.shifted_x + self.dynamic_shift_x
-                    )
-                    self.x_mean = (
-                        shifted_right_fit[0] * self.y ** 2
-                        + shifted_right_fit[1] * self.y
-                        + shifted_right_fit[2]
-                    )
-                    self.x_mean1 = (
-                        shifted_right_fit[0] * self.y1 ** 2
-                        + shifted_right_fit[1] * self.y1
-                        + shifted_right_fit[2]
-                    )
-                    bottomx = (
-                        shifted_right_fit[0] * self.bottom_y ** 2
-                        + shifted_right_fit[1] * self.bottom_y
-                        + shifted_right_fit[2]
-                    )
-                    self.bottom_dis = bottomx - 320
-                    debug_print("右侧或者右线向中线过渡")
-                else:
-                    # 正常巡线取左右拟合曲线的中间轨迹。
-                    mid_fit = (self.left_fit + self.right_fit) / 2
-                    self.x_mean = (
-                        mid_fit[0] * self.y ** 2
-                        + mid_fit[1] * self.y
-                        + mid_fit[2]
-                    )
-                    self.x_mean1 = (
-                        mid_fit[0] * self.y1 ** 2
-                        + mid_fit[1] * self.y1
-                        + mid_fit[2]
-                    )
-                    #debug_print("正常模式")
+        self.control_target_valid = False
+        self.x_mean = None
+        self.x_mean1 = None
+        self.x_error = None
+        if self.error_flag == 1:
+            if self.last_control_mode != "invalid":
+                debug_print(f"视觉本帧无可信控制目标: state={self.state}, task={self.task}")
+                self.last_control_mode = "invalid"
+            return False
 
-                self.catch_point_source = self.point_reverse_perspective(
-                    (self.x_mean, self.y)
-                )
-                # 转向控制固定使用y1高度，避免避障时动态改变y影响控制采样点。
-                self.x_error = self.x_mean1 - 320
-                if self.last_x_error is not None:
-                    self.x_error = int(self.last_x_error * 0.3 + self.x_error * 0.7)
-                self.last_x_error = self.x_error
-                if self.record_flag:
-                    self.error_x_save_list.append(self.x_error)
-            except Exception as e:
-                self.error_flag = 1
+        try:
+            bottomx = None
+            if self.state in (State.left, State.left_to_center):
+                if not self.left_fit_valid or self.left_fit is None:
+                    raise ValueError("左侧状态缺少本帧有效左线")
+                target_fit = np.copy(self.left_fit)
+                target_fit[2] += self.bike_args.shifted_x + self.dynamic_shift_x
+                control_mode = "left"
+            elif self.state in (State.right, State.right_to_center):
+                if not self.right_fit_valid or self.right_fit is None:
+                    raise ValueError("右侧状态缺少本帧有效右线")
+                target_fit = np.copy(self.right_fit)
+                target_fit[2] -= self.bike_args.shifted_x + self.dynamic_shift_x
+                control_mode = "right"
+            elif self.state == State.center:
+                if self.left_fit_valid and self.right_fit_valid:
+                    if not self.lane_pair_valid:
+                        raise ValueError("本帧双线宽度校验失败")
+                    # 双线都来自本帧时，保持原有二次曲线系数取中值逻辑。
+                    target_fit = (self.left_fit + self.right_fit) / 2
+                    control_mode = "center_double"
+                elif self.left_fit_valid:
+                    if (
+                        self.lane_width_px is None
+                        or not np.isfinite(self.lane_width_px)
+                        or self.lane_width_px <= 0
+                    ):
+                        raise ValueError("仅左线有效且没有可靠历史车道宽")
+                    target_fit = np.copy(self.left_fit)
+                    target_fit[2] += self.lane_width_px / 2
+                    control_mode = "center_left_estimate"
+                elif self.right_fit_valid:
+                    if (
+                        self.lane_width_px is None
+                        or not np.isfinite(self.lane_width_px)
+                        or self.lane_width_px <= 0
+                    ):
+                        raise ValueError("仅右线有效且没有可靠历史车道宽")
+                    target_fit = np.copy(self.right_fit)
+                    target_fit[2] -= self.lane_width_px / 2
+                    control_mode = "center_right_estimate"
+                else:
+                    raise ValueError("中心状态没有本帧有效车道线")
+            else:
+                raise ValueError(f"未知巡线状态: {self.state}")
+
+            target_samples = np.polyval(
+                target_fit,
+                np.asarray((self.y, self.y1, self.bottom_y), dtype=float),
+            )
+            if (
+                not np.isfinite(target_samples).all()
+                or np.any(target_samples < 0)
+                or np.any(target_samples >= self.img_size[0])
+            ):
+                raise ValueError("目标轨迹在控制采样位置越界或非有限")
+
+            self.x_mean = float(target_samples[0])
+            self.x_mean1 = float(target_samples[1])
+            bottomx = float(target_samples[2])
+            if self.state in (State.left, State.left_to_center):
+                self.bottom_dis = 320 - bottomx
+            elif self.state in (State.right, State.right_to_center):
+                self.bottom_dis = bottomx - 320
+
+            self.catch_point_source = self.point_reverse_perspective(
+                (self.x_mean, self.y)
+            )
+            # 转向控制固定使用y1高度，避免避障时动态改变y影响控制采样点。
+            self.x_error = self.x_mean1 - 320
+            if self.last_x_error is not None and np.isfinite(self.last_x_error):
+                self.x_error = int(self.last_x_error * 0.3 + self.x_error * 0.7)
+            if not np.isfinite(self.x_error):
+                raise ValueError("横向控制误差不是有限数")
+            self.last_x_error = self.x_error
+            self.control_target_valid = True
+            self.error_flag = 0
+            if self.last_control_mode != control_mode:
+                debug_print(f"控制目标模式切换: {control_mode}")
+                self.last_control_mode = control_mode
+            if self.record_flag:
+                self.error_x_save_list.append(self.x_error)
+            return True
+        except ValueError as e:
+            self.error_flag = 1
+            self.control_target_valid = False
+            self.x_mean = None
+            self.x_mean1 = None
+            self.x_error = None
+            if self.last_control_mode != "invalid":
                 debug_print(
-                    f"img_get_error_x异常: {e}; state={self.state}, "
-                    f"task={self.task}, error_flag={self.error_flag}, "
-                    f"leftx_mean={self.leftx_mean}, rightx_mean={self.rightx_mean}"
+                    f"视觉本帧控制目标失效: {e}; state={self.state}, "
+                    f"task={self.task}"
                 )
+                self.last_control_mode = "invalid"
+            return False
+        except Exception as e:
+            self.error_flag = 1
+            self.control_target_valid = False
+            self.x_mean = None
+            self.x_mean1 = None
+            self.x_error = None
+            self.last_control_mode = "invalid"
+            debug_print(
+                f"img_get_error_x异常: {e}; state={self.state}, "
+                f"task={self.task}, leftx_mean={self.leftx_mean}, "
+                f"rightx_mean={self.rightx_mean}"
+            )
+            return False
 
     def img_transition_line_task(self):
         """锥桶绕行后，从单侧边线平滑过渡回双线中间。"""
         if self.task != TASK_OBSTACLE:
+            return
+
+        # 切换状态的当帧刚发送完中心轨迹，保留初始化偏移到下一帧使用。
+        if self.avoidance_state_just_entered:
+            self.avoidance_state_just_entered = False
+            return
+
+        # 视觉失效期间冻结过渡，避免恢复时目标轨迹已经在后台改变。
+        if (
+            self.state in (
+                State.left,
+                State.right,
+                State.left_to_center,
+                State.right_to_center,
+            )
+            and not self.control_target_valid
+        ):
             return
 
         # 沿避障侧边线行驶，并逐步收回初始偏移。
@@ -981,8 +1096,10 @@ class Bike_class:
             double_line_centered = (
                 abs(self.x_error1) < 20 and
                 self.double_line_sign == 1 and
-                self.left_detect_sign == 1 and
-                self.right_detect_sign == 1
+                self.control_target_valid and
+                self.left_fit_valid and
+                self.right_fit_valid and
+                self.lane_pair_valid
             )
             if (self.skip_frame_times > self.initial_skip_frame_times_back or
                     double_line_centered):
@@ -994,6 +1111,7 @@ class Bike_class:
                 self.dynamic_center_x = 320
                 self.followlanes_only = 1
                 self.dynamic_shift_x = 0
+                self.avoidance_state_just_entered = False
                 self.skip_block_nums += 1
                 self.skip_frame_times = 0
                 debug_print("锥桶避障完成，恢复双线中间巡线")
@@ -1060,7 +1178,7 @@ class Bike_class:
         try:
             if self.state in (State.right, State.right_to_center):
                 if len(self.rightx_mean_list) != 10:
-                    if self.error_flag != 1:
+                    if self.error_flag != 1 and self.right_fit_valid:
                         self.rightx_mean_list.append(self.rightx_mean)
                 else:
                     # 只聚类后5帧，降低较早观测和偶发噪声的影响。
@@ -1086,7 +1204,7 @@ class Bike_class:
 
             elif self.state in (State.left, State.left_to_center):
                 if len(self.leftx_mean_list) != 10:
-                    if self.error_flag != 1:
+                    if self.error_flag != 1 and self.left_fit_valid:
                         self.leftx_mean_list.append(self.leftx_mean)
                 else:
                     leftx_mean_data = np.array(
@@ -1122,6 +1240,9 @@ class Bike_class:
         """把横向误差转换为转向包；停车等待和完赛后不发送。"""
         if (
             self.error_flag == 1
+            or not self.control_target_valid
+            or self.x_error is None
+            or not np.isfinite(self.x_error)
             or self.waiting_for_green
             or self.task == TASK_FINISHED
         ):
@@ -1482,7 +1603,13 @@ class Bike_class:
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
         if not ret or self.img is None:
-            debug_print("摄像头获取图像帧失败")
+            self._invalidate_lane_observation()
+            self.x_mean = None
+            self.x_mean1 = None
+            self.x_error = None
+            if self.last_control_mode != "invalid":
+                debug_print("摄像头获取图像帧失败，本帧控制目标失效")
+                self.last_control_mode = "invalid"
             return False
 
         # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
@@ -1497,8 +1624,7 @@ class Bike_class:
         if hough_found:
             self.img_swap_windows()
         else:
-            self.error_flag = 1
-            debug_print(f"粗定位与重捕获均失败: state={self.state}, task={self.task}")
+            self._invalidate_lane_observation()
 
         self.img_get_error_x()
         self.serial_send_x()
@@ -1560,6 +1686,11 @@ class Bike_class:
             self.block_detect_times < 1
             or self.state != State.center
             or self.error_flag == 1
+            or not self.control_target_valid
+            or not self.left_fit_valid
+            or not self.right_fit_valid
+            or not self.lane_pair_valid
+            or self.lane_width_px is None
             or self.left_point_source is None
             or self.right_point_source is None
         ):
@@ -1586,7 +1717,6 @@ class Bike_class:
             )
             block_nonzerox = np.array(blue_mask.nonzero()[1])
             if block_nonzerox.size == 0:
-                debug_print("锥桶检测区域无蓝色像素")
                 return False
 
             block_meanx = np.int32(np.mean(block_nonzerox))
@@ -1601,7 +1731,6 @@ class Bike_class:
                 if height >= self.bike_args.block_h_upper and width >= 13:
                     block_list.append((x, y, width, height))
             if len(block_list) != 1:
-                debug_print(f"锥桶轮廓数量异常: {len(block_list)}")
                 return False
 
             # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
@@ -1619,18 +1748,23 @@ class Bike_class:
             if self.catch_block_times < 2:
                 return False
 
-            # 根据当前双线间距计算单侧跟线所需的横向偏移。
-            self.shift_to_center_x = (
-                int((self.rightx_mean - self.leftx_mean) / 2)
-                - self.bike_args.shifted_x
-            )
-            self.to_center_x = self.shift_to_center_x + self.bike_args.shifted_x
-
             # 锥桶越靠近跑道中线，避障轨迹越贴近外侧车道线。
             if abs(block_detect_leftx + block_meanx - detect_center) < 10:
                 self.bike_args.shifted_x = 13
             else:
                 self.bike_args.shifted_x = 15
+
+            # 先确定本阶段基础偏移，再让单侧目标从当前双线中心连续起步。
+            left_control_x = np.polyval(self.left_fit, self.y1)
+            right_control_x = np.polyval(self.right_fit, self.y1)
+            if not np.isfinite((left_control_x, right_control_x)).all():
+                return False
+            half_lane_width = int((right_control_x - left_control_x) / 2)
+            self.shift_to_center_x = (
+                half_lane_width - self.bike_args.shifted_x
+            )
+            self.to_center_x = half_lane_width
+            self.dynamic_shift_x = self.shift_to_center_x
 
             if self.skip_block_nums == 0:
                 self.ser.write(self.bike_args.block_avoid_data)
@@ -1639,6 +1773,13 @@ class Bike_class:
 
             self.state = State.right if block_state == State.left else State.left
             debug_print(f"进入锥桶避障巡线状态: {self.state}")
+            self.skip_frame_times = 0
+            self.side_rest_start_flag = 0
+            self.side_rest_time = 0
+            self.double_line_sign = 0
+            self.leftx_mean_list.clear()
+            self.rightx_mean_list.clear()
+            self.avoidance_state_just_entered = True
             self.catch_block_times = 0
             self.followlanes_only = 0
             self.last_block_state = State.center
@@ -1684,6 +1825,9 @@ class Bike_class:
             self.img is None
             or self.state != State.center
             or self.error_flag == 1
+            or not self.left_fit_valid
+            or not self.right_fit_valid
+            or not self.lane_pair_valid
             or self.left_point_source is None
             or self.right_point_source is None
         ):
@@ -1763,15 +1907,30 @@ class Bike_class:
         warp_debug = prepare_frame(self.warp_img)
         edges_debug = prepare_frame(self.edges)
 
-        ploty = np.arange(image_height)
-        for lane_fit, color in (
-            (self.left_fit, (255, 0, 0)),
-            (self.right_fit, (0, 255, 255)),
+        for lane_fit, fit_valid, y_range, color in (
+            (
+                self.left_fit,
+                self.left_fit_valid,
+                self.left_fit_y_range,
+                (255, 0, 0),
+            ),
+            (
+                self.right_fit,
+                self.right_fit_valid,
+                self.right_fit_y_range,
+                (0, 255, 255),
+            ),
         ):
-            if lane_fit is None:
+            if not fit_valid or lane_fit is None or y_range is None:
                 continue
-            fitx = lane_fit[0] * ploty ** 2 + lane_fit[1] * ploty + lane_fit[2]
-            valid = (fitx >= 0) & (fitx < image_width)
+            y_start = max(0, int(y_range[0]))
+            y_end = min(image_height - 1, int(y_range[1]))
+            if y_end <= y_start:
+                continue
+            # 实线只覆盖当前fit实际观测到的高度，避免把外推抛物线当作检测结果。
+            ploty = np.arange(y_start, y_end + 1)
+            fitx = np.polyval(lane_fit, ploty)
+            valid = np.isfinite(fitx) & (fitx >= 0) & (fitx < image_width)
             lane_points = np.column_stack((fitx[valid], ploty[valid])).astype(np.int32)
             if len(lane_points) >= 2:
                 cv2.polylines(warp_debug, [lane_points.reshape(-1, 1, 2)], False, color, 2)
@@ -1792,19 +1951,45 @@ class Bike_class:
             )
 
         state_name = self.state.name if isinstance(self.state, State) else str(self.state)
+        lane_width_text = (
+            "-" if self.lane_width_px is None else f"{self.lane_width_px:.1f}"
+        )
+        left_residual_text = (
+            "-" if self.left_fit_residual is None else f"{self.left_fit_residual:.1f}"
+        )
+        right_residual_text = (
+            "-" if self.right_fit_residual is None else f"{self.right_fit_residual:.1f}"
+        )
+        target_text = "-" if self.x_mean1 is None else f"{self.x_mean1:.1f}"
+        raw_error_text = "-" if self.x_error is None else f"{self.x_error:.1f}"
         status_text = (
-            f"state={state_name} task={self.task} "
-            f"error_flag={self.error_flag} x_error={self.x_error1}"
+            f"state={state_name} task={self.task} err={self.error_flag} "
+            f"fit=L{int(self.left_fit_valid)}/R{int(self.right_fit_valid)} "
+            f"width={lane_width_text}"
+        )
+        control_text = (
+            f"target_valid={int(self.control_target_valid)} x_mean1={target_text} "
+            f"x_error={raw_error_text} x_error1={self.x_error1} "
+            f"res=L{left_residual_text}/R{right_residual_text}"
         )
         for frame in (img_debug, warp_debug, edges_debug):
             cv2.putText(
                 frame,
                 status_text,
+                (10, image_height - 38),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 0, 255),
+                1,
+            )
+            cv2.putText(
+                frame,
+                control_text,
                 (10, image_height - 15),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
+                0.42,
                 (0, 0, 255),
-                2,
+                1,
             )
         return img_debug, warp_debug, edges_debug
 
@@ -2033,9 +2218,30 @@ class Bike_class:
                         if stream_last_update > 0
                         else None
                     )
+
+                    def finite_number(value):
+                        if value is None or not np.isfinite(value):
+                            return None
+                        return float(value)
+
                     body = json.dumps(
                         {
                             "x_error1": bike.x_error1,
+                            "x_error": finite_number(bike.x_error),
+                            "x_mean1": finite_number(bike.x_mean1),
+                            "control_target_valid": bike.control_target_valid,
+                            "left_fit_valid": bike.left_fit_valid,
+                            "right_fit_valid": bike.right_fit_valid,
+                            "lane_pair_valid": bike.lane_pair_valid,
+                            "lane_width_px": finite_number(bike.lane_width_px),
+                            "left_fit_residual": finite_number(
+                                bike.left_fit_residual
+                            ),
+                            "right_fit_residual": finite_number(
+                                bike.right_fit_residual
+                            ),
+                            "left_fit_y_range": bike.left_fit_y_range,
+                            "right_fit_y_range": bike.right_fit_y_range,
                             "task": bike.task,
                             "state": state_name,
                             "perspective_api": 1,
