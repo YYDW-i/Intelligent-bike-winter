@@ -434,7 +434,7 @@ python3 -m unittest discover -s tests -v
 | `img_HoughLines_filter()` | 右侧 Hough 候选点 | **实心圆** `cv2.circle` | `(255,255,255)` | 白色 | `self.warp_img` | 标记右侧 Hough 候选位置 |
 | `img_HoughLines_filter()` | `leftx_mean` | **竖直直线** `cv2.line` | `(255,0,0)` | 蓝色 | `self.warp_img` | 表示左侧 Hough 粗定位平均位置 |
 | `img_HoughLines_filter()` | `rightx_mean` | **竖直直线** `cv2.line` | `(255,0,0)` | 蓝色 | `self.warp_img` | 表示右侧 Hough 粗定位平均位置 |
-| `build_debug_frame()` | `left_fit` | **二次拟合曲线** `cv2.polylines` | `(255,0,0)` | 蓝色 | `warp_debug` | 显示最终左车道拟合曲线 |
+| `build_debug_frame()` | `left_fit` | **二次拟合曲线** `cv2.polylines` | `(0,255,0)` | 绿色 | `warp_debug` | 显示最终左车道拟合曲线 |
 | `build_debug_frame()` | `right_fit` | **二次拟合曲线** `cv2.polylines` | `(0,255,255)` | 黄色 | `warp_debug` | 显示最终右车道拟合曲线 |
 | `build_debug_frame()` | `self.img / self.warp_img / self.edges` 标签 | **文字** `cv2.putText` | `(0,255,0)` | 绿色 | 三个调试副本 | 标记当前调试图像类型 |
 | `build_debug_frame()` | `state/task/x_error...` | **文字** `cv2.putText` | `(0,0,255)` | 红色 | `debug_frame` | 显示当前运行状态 |

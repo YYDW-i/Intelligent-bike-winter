@@ -177,8 +177,10 @@ class Bike_class:
         self.lane_width_px = None
         self.lane_pair_valid = False
         self.skip_frame_times = 0
-        self.initial_skip_frame_times_deviate = 50
+
+        self.initial_skip_frame_times_deviate = 70
         self.initial_skip_frame_times_back = 75
+
         self.shift_to_center_x = 0
         self.to_center_x = 0
         self.dynamic_shift_x = 0
@@ -1101,7 +1103,7 @@ class Bike_class:
                 self.right_fit_valid and
                 self.lane_pair_valid
             )
-            if (self.skip_frame_times > self.initial_skip_frame_times_back or
+            if (self.skip_frame_times > self.initial_skip_frame_times_back and
                     double_line_centered):
                 self.y = 160
                 self.double_line_sign = 0
@@ -1115,8 +1117,9 @@ class Bike_class:
                 self.skip_block_nums += 1
                 self.skip_frame_times = 0
                 debug_print("锥桶避障完成，恢复双线中间巡线")
-                self.ser.write(self.bike_args.block_speedup_data)
                 self.ser.flushOutput()
+                self.ser.write(self.bike_args.block_speedup_data)
+             
 
                 if self.skip_block_nums == 1:
                     self.task = TASK_SPEED_BUMP
@@ -1272,7 +1275,7 @@ class Bike_class:
         self.x_error_last = self.x_error1
 
         # 转向协议：[帧头0xA5][指令0x00][16位有符号值高字节][低字节]。
-        # debug_print(f"x_error1: {self.x_error1}")
+        debug_print(f"x_error1: {self.x_error1}")
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
@@ -1280,8 +1283,8 @@ class Bike_class:
             (self.x_error1 >> 8) & 0xFF,
             self.x_error1 & 0xFF,
         )
-        self.ser.write(error_x_packdata)
         self.ser.flushOutput()
+        self.ser.write(error_x_packdata)
         return True
 
     # ===== 旧赛制保留：箭头、变道和斑马线（正式主流程不调用） =====
@@ -1486,8 +1489,9 @@ class Bike_class:
             if road_sign == self.last_crossroad_sign and road_sign == 1:
                 self.catch_crossroad_time += 1
                 if self.catch_crossroad_time >= 2:
-                    self.ser.write(self.bike_args.crosswalk_data)
                     self.ser.flushOutput()
+                    self.ser.write(self.bike_args.crosswalk_data)
+                    
                     self.wait_back_center_flag = 1
                     self.catch_crossroad_time = 0
                     self.last_crossroad_sign = 0
@@ -1579,8 +1583,9 @@ class Bike_class:
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
         elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
-            self.ser.write(self.bike_args.traffic_light_start_data)
             self.ser.flushOutput()
+            self.ser.write(self.bike_args.traffic_light_start_data)
+            #self.ser.flushOutput()
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
             debug_print("连续检测到绿灯，发送启动指令")
@@ -1588,8 +1593,9 @@ class Bike_class:
         self.catch_traffic_light_time = 0
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
         if expected_sign == TRAFFIC_LIGHT_RED:
-            self.ser.write(self.bike_args.traffic_light_stop_data)
             self.ser.flushOutput()
+            self.ser.write(self.bike_args.traffic_light_stop_data)
+            #self.ser.flushOutput()
             self.waiting_for_green = True
 
             self.wait_green_time = time.monotonic()
@@ -1717,6 +1723,7 @@ class Bike_class:
             )
             block_nonzerox = np.array(blue_mask.nonzero()[1])
             if block_nonzerox.size == 0:
+                debug_print("锥桶检测区域无蓝色像素，跳过本帧检测")
                 return False
 
             block_meanx = np.int32(np.mean(block_nonzerox))
@@ -1731,6 +1738,7 @@ class Bike_class:
                 if height >= self.bike_args.block_h_upper and width >= 13:
                     block_list.append((x, y, width, height))
             if len(block_list) != 1:
+                debug_print(f"锥桶检测异常: block_list={block_list}")
                 return False
 
             # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
@@ -1767,8 +1775,9 @@ class Bike_class:
             self.dynamic_shift_x = self.shift_to_center_x
 
             if self.skip_block_nums == 0:
-                self.ser.write(self.bike_args.block_avoid_data)
                 self.ser.flushOutput()
+                self.ser.write(self.bike_args.block_avoid_data)
+                #self.ser.flushOutput()
                 debug_print("检测到锥桶，发送减速指令")
 
             self.state = State.right if block_state == State.left else State.left
@@ -1912,7 +1921,7 @@ class Bike_class:
                 self.left_fit,
                 self.left_fit_valid,
                 self.left_fit_y_range,
-                (255, 0, 0),
+                (0, 255, 0),
             ),
             (
                 self.right_fit,
@@ -2510,7 +2519,7 @@ class Bike_class:
             return False
 
         self.ser.write(self.bike_args.speedup_data)
-        self.ser.flushOutput()
+        
         debug_print(f"减速等待{self.bike_args.speed_bump_slowdown_seconds:g}秒结束，发送加速指令")
         self.speed_bump_slowdown_start_time = None
         self.task = TASK_STOP_LINE
@@ -2538,8 +2547,9 @@ class Bike_class:
 
             
         if self.detect_stop_line_flag == 1 and time.monotonic() - self.detect_stop_line_current_time >= self.detect_stop_line_time:
-            self.ser.write(self.bike_args.stop_line)
             self.ser.flushOutput()
+            self.ser.write(self.bike_args.stop_line)
+            
             # 进入完赛状态，防止后续帧重复发送停车和转向指令。
             self.task = TASK_FINISHED
             debug_print(f"当前任务: {self.task}")
