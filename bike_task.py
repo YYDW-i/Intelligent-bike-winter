@@ -1,5 +1,6 @@
 import base64
 import math
+import socket
 import struct
 import threading
 import time
@@ -33,6 +34,8 @@ cap = cv2.VideoCapture(0)
 debug_logs = deque(maxlen=200)
 debug_logs_lock = threading.Lock()
 debug_log_sequence = 0
+debug_log_rate_limit = {}
+debug_log_rate_limit_lock = threading.Lock()
 
 task_or_debug = 0 # 0表示比赛任务，1表示调试模式
 
@@ -65,6 +68,18 @@ def debug_print(message):
     # 3. 保存本地文件
     with open(LOG_FILE,"a",encoding="utf-8") as f:
         f.write(log_message+"\n")
+
+
+def debug_print_rate_limited(key, message, interval=1.0):
+    """限制高频调试信息，避免终端和日志I/O挤占远程调试链路。"""
+    now = time.monotonic()
+    with debug_log_rate_limit_lock:
+        last_time = debug_log_rate_limit.get(key)
+        if last_time is not None and now - last_time < interval:
+            return False
+        debug_log_rate_limit[key] = now
+    debug_print(message)
+    return True
 
 class State(Enum):
     left = 1
@@ -253,9 +268,12 @@ class Bike_class:
         self.debug_stream_server = None
         self.debug_stream_thread = None
         self.debug_stream_frames = (None, None, None)
+        self.debug_stream_viewers = [0, 0, 0]
         self.debug_stream_frame_id = 0
         self.debug_stream_last_update = 0.0
-        self.debug_stream_interval = 0.1
+        # 手机热点调试默认5 FPS，降低与SSH终端争抢带宽和编码CPU。
+        self.debug_stream_interval = 0.2
+        self.debug_stream_lifecycle_lock = threading.Lock()
         self.debug_stream_lock = threading.Lock()
 
         # 以下变量和模板只供旧赛制函数使用，main_task不会读取
@@ -1275,7 +1293,11 @@ class Bike_class:
         self.x_error_last = self.x_error1
 
         # 转向协议：[帧头0xA5][指令0x00][16位有符号值高字节][低字节]。
-        debug_print(f"x_error1: {self.x_error1}")
+        debug_print_rate_limited(
+            "x_error1",
+            f"x_error1: {self.x_error1}",
+            0.5,
+        )
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
@@ -1602,7 +1624,11 @@ class Bike_class:
 
             debug_print("连续检测到红灯，发送停车指令")
         
-        debug_print(f"当前任务: {self.task}")
+        debug_print_rate_limited(
+            "traffic-light-task",
+            f"当前任务: {self.task}",
+            1.0,
+        )
         return True
 
     def main_task(self):
@@ -1723,7 +1749,11 @@ class Bike_class:
             )
             block_nonzerox = np.array(blue_mask.nonzero()[1])
             if block_nonzerox.size == 0:
-                debug_print("锥桶检测区域无蓝色像素，跳过本帧检测")
+                debug_print_rate_limited(
+                    "block-no-blue",
+                    "锥桶检测区域无蓝色像素，跳过本帧检测",
+                    2.0,
+                )
                 return False
 
             block_meanx = np.int32(np.mean(block_nonzerox))
@@ -1738,7 +1768,11 @@ class Bike_class:
                 if height >= self.bike_args.block_h_upper and width >= 13:
                     block_list.append((x, y, width, height))
             if len(block_list) != 1:
-                debug_print(f"锥桶检测异常: block_list={block_list}")
+                debug_print_rate_limited(
+                    "block-count",
+                    f"锥桶检测异常: block_list={block_list}",
+                    2.0,
+                )
                 return False
 
             # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
@@ -2091,36 +2125,59 @@ class Bike_class:
 
     def update_debug_stream(self):
         """编码并更新远程调试流的最新一帧。"""
-        if self.debug_stream_server is None:
+        stream_server = self.debug_stream_server
+        if stream_server is None:
             return False
 
         now = time.monotonic()
         if now - self.debug_stream_last_update < self.debug_stream_interval:
             return True
 
-        encoded_frames = []
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 72]
-        for debug_view in self.build_debug_views():
+        with self.debug_stream_lock:
+            if self.debug_stream_server is not stream_server:
+                return False
+            active_views = tuple(
+                index
+                for index, viewer_count in enumerate(self.debug_stream_viewers)
+                if viewer_count > 0
+            )
+            encoded_frames = list(self.debug_stream_frames)
+        if not active_views:
+            # 没有浏览器观看时不做JPEG编码，避免无意义占用控制主循环CPU。
+            return True
+
+        debug_views = self.build_debug_views()
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 60]
+        for view in active_views:
             encode_ok, encoded_frame = cv2.imencode(
                 ".jpg",
-                debug_view,
+                debug_views[view],
                 encode_params,
             )
             if not encode_ok:
                 return False
-            encoded_frames.append(encoded_frame.tobytes())
+            encoded_frames[view] = encoded_frame.tobytes()
 
         with self.debug_stream_lock:
+            # 停止或重启期间完成的旧编码不能重新写回新一代服务。
+            if self.debug_stream_server is not stream_server:
+                return False
             self.debug_stream_frames = tuple(encoded_frames)
             self.debug_stream_frame_id += 1
             self.debug_stream_last_update = now
         return True
 
-    def start_debug_stream(self, port=8000):
-        """在本机启动MJPEG服务，并提供独立的坐标标注调试页面。"""
+    def start_debug_stream(self, port=8000, host="127.0.0.1"):
+        """启动MJPEG服务；默认仅本机，也可显式绑定热点网卡地址。"""
+        with self.debug_stream_lifecycle_lock:
+            return self._start_debug_stream(port, host)
+
+    def _start_debug_stream(self, port, host):
+        """在生命周期锁内创建并启动调试服务。"""
         if self.debug_stream_server is not None:
             return False
 
+        bind_host = str(host).strip() or "127.0.0.1"
         bike = self
         debug_page_path = Path(__file__).resolve().with_name("debug_overlay.html")
         try:
@@ -2131,6 +2188,7 @@ class Bike_class:
 
         class DebugStreamHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 5.0
 
             def handle(self):
                 try:
@@ -2309,31 +2367,71 @@ class Bike_class:
                     self.send_error(400, "invalid stream view")
                     return
 
-                self.close_connection = True
-                self.send_response(200)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Connection", "close")
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                self.end_headers()
-                last_frame_id = -1
+                registered_viewer = False
+                with bike.debug_stream_lock:
+                    # stop/restart 后到达的旧请求不能污染新服务的观看计数。
+                    if bike.debug_stream_server is not self.server:
+                        self.close_connection = True
+                        return
+                    bike.debug_stream_viewers[view] += 1
+                    registered_viewer = True
                 try:
-                    while bike.debug_stream_server is not None:
+                    # 弱热点半开连接必须有有限写等待；缓存帧心跳会触发失效检测。
+                    self.connection.settimeout(5.0)
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_KEEPALIVE,
+                        1,
+                    )
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.send_header(
+                        "Content-Type",
+                        "multipart/x-mixed-replace; boundary=frame",
+                    )
+                    self.end_headers()
+                    last_frame_id = -1
+                    last_send_time = 0.0
+                    while bike.debug_stream_server is self.server:
                         with bike.debug_stream_lock:
                             frame_id = bike.debug_stream_frame_id
                             frame = bike.debug_stream_frames[view]
-                        if frame is None or frame_id == last_frame_id:
-                            time.sleep(0.02)
+                        now = time.monotonic()
+                        if frame is None:
+                            time.sleep(0.05)
+                            continue
+                        if (
+                            frame_id == last_frame_id
+                            and now - last_send_time < 2.0
+                        ):
+                            time.sleep(0.05)
                             continue
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                        self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii"))
+                        content_length = (
+                            f"Content-Length: {len(frame)}\r\n\r\n"
+                        ).encode("ascii")
+                        self.wfile.write(content_length)
                         self.wfile.write(frame)
                         self.wfile.write(b"\r\n")
                         self.wfile.flush()
                         last_frame_id = frame_id
+                        last_send_time = time.monotonic()
                 except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
                     pass
+                finally:
+                    with bike.debug_stream_lock:
+                        if (
+                            registered_viewer
+                            and bike.debug_stream_server is self.server
+                        ):
+                            bike.debug_stream_viewers[view] = max(
+                                0,
+                                bike.debug_stream_viewers[view] - 1,
+                            )
 
             def do_POST(self):
                 request_path, _, _ = self.path.partition("?")
@@ -2383,7 +2481,7 @@ class Bike_class:
 
         try:
             self.debug_stream_server = ThreadingHTTPServer(
-                ("127.0.0.1", port),
+                (bind_host, port),
                 DebugStreamHandler,
             )
             self.debug_stream_server.daemon_threads = True
@@ -2393,7 +2491,10 @@ class Bike_class:
                 daemon=True,
             )
             self.debug_stream_thread.start()
-            debug_print(f"远程视觉调试已启动: http://127.0.0.1:{port}")
+            actual_port = self.debug_stream_server.server_address[1]
+            debug_print(
+                f"远程视觉调试已启动: http://{bind_host}:{actual_port}"
+            )
             return True
         except Exception as e:
             self.debug_stream_server = None
@@ -2403,6 +2504,11 @@ class Bike_class:
 
     def stop_debug_stream(self):
         """停止远程调试服务并清空缓存帧。"""
+        with self.debug_stream_lifecycle_lock:
+            return self._stop_debug_stream()
+
+    def _stop_debug_stream(self):
+        """在生命周期锁内停止调试服务。"""
         if self.debug_stream_server is None:
             return False
         server = self.debug_stream_server
@@ -2415,6 +2521,7 @@ class Bike_class:
             thread.join(timeout=1)
         with self.debug_stream_lock:
             self.debug_stream_frames = (None, None, None)
+            self.debug_stream_viewers = [0, 0, 0]
         debug_print("远程视觉调试已关闭")
         return True
 
@@ -2563,7 +2670,8 @@ if __name__ == "__main__":
             bike.main_task()
     else:
         bike = Bike_class()
-        if not bike.start_debug_stream(8000):
+        debug_host = os.environ.get("BIKE_DEBUG_HOST", "127.0.0.1")
+        if not bike.start_debug_stream(8000, host=debug_host):
             raise RuntimeError("远程视觉调试服务启动失败")
         try:
             while True:

@@ -78,6 +78,7 @@ class _SerialRecorder:
 class BikeTaskTests(unittest.TestCase):
     def make_bike(self):
         bike = bike_task.Bike_class.__new__(bike_task.Bike_class)
+        bike.debug_stream_lifecycle_lock = threading.Lock()
         bike.img_size = (640, 480)
         bike.dynamic_center_x = 320
         bike.bike_args = SimpleNamespace(find_current_x_delta_x=160)
@@ -938,7 +939,32 @@ class BikeTaskTests(unittest.TestCase):
             ((320, 440), (360, 150), (0, 128, 255), 2),
         )
 
-    def test_debug_stream_binds_only_to_loopback(self):
+    def test_high_frequency_debug_log_is_rate_limited(self):
+        key = f"unit-test-{id(self)}"
+        bike_task.debug_log_rate_limit.pop(key, None)
+        try:
+            with (
+                patch.object(
+                    bike_task.time,
+                    "monotonic",
+                    side_effect=(100.0, 100.2, 100.6),
+                ),
+                patch.object(bike_task, "debug_print") as printer,
+            ):
+                self.assertTrue(
+                    bike_task.debug_print_rate_limited(key, "first", 0.5)
+                )
+                self.assertFalse(
+                    bike_task.debug_print_rate_limited(key, "hidden", 0.5)
+                )
+                self.assertTrue(
+                    bike_task.debug_print_rate_limited(key, "second", 0.5)
+                )
+            self.assertEqual(printer.call_count, 2)
+        finally:
+            bike_task.debug_log_rate_limit.pop(key, None)
+
+    def test_debug_stream_defaults_to_loopback(self):
         bike = self.make_bike()
         bike.img = None
         bike.warp_img = None
@@ -962,6 +988,7 @@ class BikeTaskTests(unittest.TestCase):
         bike.debug_stream_server = None
         bike.debug_stream_thread = None
         bike.debug_stream_frames = (None, None, None)
+        bike.debug_stream_viewers = [0, 0, 0]
         bike.debug_stream_frame_id = 0
         bike.debug_stream_last_update = 0.0
         bike.debug_stream_interval = 0.0
@@ -970,6 +997,10 @@ class BikeTaskTests(unittest.TestCase):
         self.assertTrue(bike.start_debug_stream(0))
         try:
             self.assertEqual(bike.debug_stream_server.server_address[0], "127.0.0.1")
+            self.assertEqual(
+                bike.debug_stream_server.RequestHandlerClass.timeout,
+                5.0,
+            )
             port = bike.debug_stream_server.server_address[1]
             with urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
                 debug_page = response.read().decode("utf-8")
@@ -983,6 +1014,10 @@ class BikeTaskTests(unittest.TestCase):
             self.assertIn('/stream.mjpg?view=${streamView}', debug_page)
             self.assertIn('id="xErrorValue"', debug_page)
             self.assertIn('id="taskValue"', debug_page)
+            self.assertNotIn("streamRefreshTimer", debug_page)
+            self.assertIn('document.addEventListener("visibilitychange"', debug_page)
+            self.assertIn('window.addEventListener("pageshow"', debug_page)
+            self.assertIn("streamReconnectDelay", debug_page)
 
             with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
                 client.sendall(
@@ -1031,16 +1066,80 @@ class BikeTaskTests(unittest.TestCase):
                 self.assertEqual(result, expected_result)
                 setter.assert_called_once_with(expected_result["points"])
 
-            self.assertTrue(bike.update_debug_stream())
-            self.assertEqual(bike.debug_stream_frame_id, 1)
-            self.assertEqual(len(bike.debug_stream_frames), 3)
-            with urlopen(
+            stream_response = urlopen(
                 f"http://127.0.0.1:{port}/stream.mjpg?view=1",
                 timeout=2,
-            ) as response:
-                self.assertEqual(response.readline(), b"--frame\r\n")
+            )
+            try:
+                with patch.object(
+                    bike_task.cv2,
+                    "imencode",
+                    return_value=(True, _EncodedFrame()),
+                ) as encoder:
+                    self.assertTrue(bike.update_debug_stream())
+                self.assertEqual(bike.debug_stream_frame_id, 1)
+                self.assertEqual(len(bike.debug_stream_frames), 3)
+                encoder.assert_called_once()
+                self.assertEqual(
+                    encoder.call_args.args[2],
+                    [bike_task.cv2.IMWRITE_JPEG_QUALITY, 60],
+                )
+                self.assertEqual(stream_response.readline(), b"--frame\r\n")
+            finally:
+                stream_response.close()
         finally:
             bike.stop_debug_stream()
+
+    def test_debug_stream_can_bind_explicit_hotspot_address(self):
+        bike = self.make_bike()
+        bike.debug_stream_server = None
+        bike.debug_stream_thread = None
+        bike.debug_stream_frames = (None, None, None)
+        bike.debug_stream_viewers = [0, 0, 0]
+        bike.debug_stream_frame_id = 0
+        bike.debug_stream_last_update = 0.0
+        bike.debug_stream_interval = 0.2
+        bike.debug_stream_lock = threading.Lock()
+
+        self.assertTrue(bike.start_debug_stream(0, host="0.0.0.0"))
+        try:
+            self.assertEqual(bike.debug_stream_server.server_address[0], "0.0.0.0")
+        finally:
+            bike.stop_debug_stream()
+
+    def test_debug_stream_discards_frame_when_server_changes_during_encode(self):
+        bike = self.make_bike()
+        original_server = object()
+        replacement_server = object()
+        bike.debug_stream_server = original_server
+        bike.debug_stream_frames = (None, None, None)
+        bike.debug_stream_viewers = [1, 0, 0]
+        bike.debug_stream_frame_id = 0
+        bike.debug_stream_last_update = 0.0
+        bike.debug_stream_interval = 0.0
+        bike.debug_stream_lock = threading.Lock()
+
+        def replace_server_during_view_build():
+            bike.debug_stream_server = replacement_server
+            frame = np.zeros((2, 2, 3), dtype=np.uint8)
+            return frame, frame, frame
+
+        with (
+            patch.object(
+                bike,
+                "build_debug_views",
+                side_effect=replace_server_during_view_build,
+            ),
+            patch.object(
+                bike_task.cv2,
+                "imencode",
+                return_value=(True, _EncodedFrame()),
+            ),
+        ):
+            self.assertFalse(bike.update_debug_stream())
+
+        self.assertEqual(bike.debug_stream_frames, (None, None, None))
+        self.assertEqual(bike.debug_stream_frame_id, 0)
 
     def test_debug_pixel_returns_bgr_rgb_and_hsv(self):
         bike = self.make_bike()

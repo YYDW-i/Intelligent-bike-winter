@@ -446,10 +446,14 @@
     let logCursor = 0;
     let streamView = 0;
     let streamReady = false;
+    let streamStale = false;
+    let streamPaused = document.hidden;
     let streamReconnectTimer = null;
-    let streamRefreshTimer = null;
+    let streamReconnectDelay = 1000;
     let apiConnected = false;
     let telemetryFailures = 0;
+    let telemetryPollDelay = 500;
+    let logPollDelay = 1000;
 
     function clampInteger(value, min, max) {
       const number = Number.parseInt(value, 10);
@@ -873,6 +877,11 @@
     }
 
     function renderConnectionStatus() {
+      if (streamPaused) {
+        statusDot.className = "status-dot";
+        streamStatus.textContent = "页面在后台，视频流已暂停";
+        return;
+      }
       if (!apiConnected) {
         statusDot.className = telemetryFailures >= 3
           ? "status-dot offline"
@@ -883,43 +892,40 @@
         return;
       }
       statusDot.className = streamReady ? "status-dot online" : "status-dot";
-      streamStatus.textContent = streamReady
-        ? "视频流已连接"
-        : "服务在线，视频流重连中";
+      if (streamReady && streamStale) {
+        streamStatus.textContent = "视频流已连接，服务端图像生成暂停";
+      } else {
+        streamStatus.textContent = streamReady
+          ? "视频流已连接"
+          : "服务在线，视频流重连中";
+      }
     }
 
     function reconnectStream() {
+      if (document.hidden) return;
       if (streamReconnectTimer !== null) {
         window.clearTimeout(streamReconnectTimer);
         streamReconnectTimer = null;
       }
-      if (streamRefreshTimer !== null) {
-        window.clearTimeout(streamRefreshTimer);
-      }
       streamReady = false;
       stream.src = `/stream.mjpg?view=${streamView}&t=${Date.now()}`;
-      streamRefreshTimer = window.setTimeout(() => {
-        streamRefreshTimer = null;
-        reconnectStream();
-      }, 20000);
       renderConnectionStatus();
     }
 
     function scheduleStreamReconnect() {
-      if (streamRefreshTimer !== null) {
-        window.clearTimeout(streamRefreshTimer);
-        streamRefreshTimer = null;
-      }
-      if (streamReconnectTimer !== null) return;
+      if (document.hidden || streamReconnectTimer !== null) return;
+      const retryDelay = streamReconnectDelay;
+      streamReconnectDelay = Math.min(streamReconnectDelay * 2, 15000);
       streamReconnectTimer = window.setTimeout(() => {
         streamReconnectTimer = null;
         reconnectStream();
-      }, 1000);
+      }, retryDelay);
     }
 
     function setView(index) {
       if (streamView !== index) {
         streamView = index;
+        streamReconnectDelay = 1000;
         reconnectStream();
       }
       finishEdit();
@@ -997,6 +1003,7 @@
         window.clearTimeout(streamReconnectTimer);
         streamReconnectTimer = null;
       }
+      streamReconnectDelay = 1000;
       streamReady = true;
       renderConnectionStatus();
     });
@@ -1004,6 +1011,38 @@
       streamReady = false;
       renderConnectionStatus();
       scheduleStreamReconnect();
+    });
+    document.addEventListener("visibilitychange", () => {
+      streamPaused = document.hidden;
+      if (streamPaused) {
+        if (streamReconnectTimer !== null) {
+          window.clearTimeout(streamReconnectTimer);
+          streamReconnectTimer = null;
+        }
+        stream.removeAttribute("src");
+        streamReady = false;
+      } else {
+        streamReconnectDelay = 1000;
+        reconnectStream();
+      }
+      renderConnectionStatus();
+    });
+    window.addEventListener("pagehide", () => {
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      streamPaused = true;
+      streamReady = false;
+      stream.removeAttribute("src");
+    });
+    window.addEventListener("pageshow", () => {
+      if (!document.hidden && !stream.hasAttribute("src")) {
+        streamPaused = false;
+        streamReconnectDelay = 1000;
+        reconnectStream();
+      }
+      renderConnectionStatus();
     });
 
     document.querySelectorAll(".tool").forEach((button) => {
@@ -1189,10 +1228,15 @@
         appendLogs(payload.items || []);
         logCursor = Number.isFinite(payload.last_id) ? payload.last_id : logCursor;
         logStatus.textContent = "实时";
+        logPollDelay = 1000;
       } catch (error) {
         logStatus.textContent = "连接失败";
+        logPollDelay = Math.min(logPollDelay * 2, 8000);
       } finally {
-        window.setTimeout(pollLogs, 1000);
+        const nextDelay = document.hidden
+          ? Math.max(logPollDelay, 5000)
+          : logPollDelay;
+        window.setTimeout(pollLogs, nextDelay);
       }
     }
 
@@ -1207,6 +1251,7 @@
         );
         perspectiveApiAvailable = data.perspective_api === 1;
         telemetryFailures = 0;
+        telemetryPollDelay = 500;
         apiConnected = true;
         xErrorValue.textContent = String(data.x_error1);
         taskValue.textContent = String(data.task);
@@ -1214,12 +1259,11 @@
         taskDetail.textContent = `${taskName} · state=${data.state}`;
         telemetryStatus.textContent = "实时";
         const streamFrameAge = Number(data.stream_frame_age_ms);
-        if (Number.isFinite(streamFrameAge) && streamFrameAge > 3000) {
-          streamReady = false;
-          scheduleStreamReconnect();
-        }
+        // 帧龄仅代表工控机是否继续产图，不能据此判断浏览器网络连接。
+        streamStale = Number.isFinite(streamFrameAge) && streamFrameAge > 3000;
       } catch (error) {
         telemetryFailures += 1;
+        telemetryPollDelay = Math.min(telemetryPollDelay * 2, 8000);
         if (telemetryFailures >= 3) apiConnected = false;
         telemetryStatus.textContent = telemetryFailures >= 3 ? "连接失败" : "短暂重试";
       } finally {
@@ -1227,7 +1271,10 @@
         if (perspectiveApiAvailable !== previousPerspectiveApiState) {
           updatePerspectiveControls();
         }
-        window.setTimeout(pollTelemetry, 250);
+        const nextDelay = document.hidden
+          ? Math.max(telemetryPollDelay, 2000)
+          : telemetryPollDelay;
+        window.setTimeout(pollTelemetry, nextDelay);
       }
     }
 
