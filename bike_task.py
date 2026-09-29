@@ -1935,6 +1935,35 @@ class Bike_class:
             if len(lane_points) >= 2:
                 cv2.polylines(warp_debug, [lane_points.reshape(-1, 1, 2)], False, color, 2)
 
+        # 只在鸟瞰调试副本上绘制车辆控制参考，不参与正式视觉处理。
+        # 紫色竖线表示自行车当前位置；橙色线表示最后发送的转向量期望跟踪方向。
+        bike_center_x = image_width // 2
+        guide_y_top = int(np.clip(self.y1, 0, image_height - 1))
+        guide_y_bottom = int(np.clip(self.bottom_y, 0, image_height - 1))
+        guide_y_top, guide_y_bottom = sorted((guide_y_top, guide_y_bottom))
+        steering_value = self.x_error1
+        if steering_value is None or not np.isfinite(steering_value):
+            steering_value = 0
+        # 转向量与图像横坐标方向相反；调试显示按每个控制单位一像素映射。
+        ideal_x = int(
+            np.clip(bike_center_x - float(steering_value), 0, image_width - 1)
+        )
+        guide_origin = (bike_center_x, guide_y_bottom)
+        cv2.line(
+            warp_debug,
+            guide_origin,
+            (bike_center_x, guide_y_top),
+            (255, 0, 255),
+            4,
+        )
+        cv2.line(
+            warp_debug,
+            guide_origin,
+            (ideal_x, guide_y_top),
+            (0, 128, 255),
+            2,
+        )
+
         for frame, label in (
             (img_debug, "self.img"),
             (warp_debug, "self.warp_img"),

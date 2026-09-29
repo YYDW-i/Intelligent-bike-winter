@@ -903,6 +903,41 @@ class BikeTaskTests(unittest.TestCase):
         np.testing.assert_array_equal(bike.warp_img, original_warp)
         self.assertIsNot(warp_debug, bike.warp_img)
 
+    def test_debug_views_draw_bike_position_and_last_steering_guide(self):
+        bike = self.make_bike()
+        bike.img = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.warp_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.edges = np.zeros((480, 640, 3), dtype=np.uint8)
+        bike.x_error1 = -40
+        line_calls = []
+
+        def capture_line(frame, start, end, color, thickness):
+            line_calls.append((frame, start, end, color, thickness))
+            return frame
+
+        with (
+            patch.object(
+                bike_task.cv2,
+                "resize",
+                side_effect=lambda frame, size: frame.copy(),
+                create=True,
+            ),
+            patch.object(bike_task.cv2, "line", side_effect=capture_line),
+        ):
+            _, warp_debug, _ = bike.build_debug_views()
+
+        self.assertEqual(len(line_calls), 2)
+        self.assertIs(line_calls[0][0], warp_debug)
+        self.assertEqual(
+            line_calls[0][1:],
+            ((320, 440), (320, 150), (255, 0, 255), 4),
+        )
+        self.assertIs(line_calls[1][0], warp_debug)
+        self.assertEqual(
+            line_calls[1][1:],
+            ((320, 440), (360, 150), (0, 128, 255), 2),
+        )
+
     def test_debug_stream_binds_only_to_loopback(self):
         bike = self.make_bike()
         bike.img = None
