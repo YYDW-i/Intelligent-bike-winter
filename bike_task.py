@@ -141,6 +141,12 @@ class Bike_args:
 
         # 减速带和终点线共用的黄色横线检测参数
         self.stop_line1_detect_y = 400
+        self.horizontal_line_hough_threshold = 140
+        self.horizontal_line_min_length = 115
+        self.horizontal_line_max_gap = 10
+        self.horizontal_line_min_span = 115
+        self.horizontal_line_max_angle_deg = 15
+        self.yellow_line_confirm_frames = 2
 
         # 下位机数据包；复用关系必须在联调时与控制端确认
         self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)  #减速指令
@@ -165,6 +171,9 @@ class Bike_class:
         # 参数、透视矩阵与硬件接口
         self.bike_args = Bike_args()
         self.kmeans = KMeans(n_clusters=2)
+        # HTTP线程只负责生成并暂存新矩阵，主循环在下一帧统一切换。
+        self.perspective_lock = threading.Lock()
+        self.pending_perspective = None
         self.M = None
         self.M_inverse = None
         self.M_inverse_list = None
@@ -222,6 +231,7 @@ class Bike_class:
 
         self.wait_green_time = -1
 
+        self.speed_bump_line_times = 0
         self.stop_line_times = 0
         self.wait_speed_bump_clear_flag = 0
         self.speed_bump_slowdown_start_time = None
@@ -364,15 +374,77 @@ class Bike_class:
 
     def interpolate_value(self, start_value, end_value, initial_times, current_times):
         """按当前帧数将数值从start_value线性过渡到end_value。"""
+        if initial_times <= 0:
+            return int(end_value)
+        current_times = max(0, min(current_times, initial_times))
         step = (end_value - start_value) / initial_times
         current_value = start_value + step * current_times
         return int(current_value)
 
     def interpolate_inv(self, start_value, end_value, initial_times, current_times):
         """按当前帧数将数值从end_value线性回落到start_value。"""
+        if initial_times <= 0:
+            return int(start_value)
+        current_times = max(0, min(current_times, initial_times))
         step = (end_value - start_value) / initial_times
         current_value = end_value - step * current_times
         return int(current_value)
+
+    def _reset_tracking_after_perspective(self):
+        """透视坐标变化后清除旧坐标系中的拟合与控制目标。"""
+        self.warp_img = None
+        self.edges = None
+        self.line_points_x = []
+        self.left_line_x = []
+        self.right_line_x = []
+        self.left_fit = None
+        self.right_fit = None
+        self.left_fit_valid = False
+        self.right_fit_valid = False
+        self.left_fit_residual = None
+        self.right_fit_residual = None
+        self.left_fit_y_range = None
+        self.right_fit_y_range = None
+        self.left_fit_missed_frames = 0
+        self.right_fit_missed_frames = 0
+        self.lane_width_px = None
+        self.lane_pair_valid = False
+        self.leftx_mean = 0
+        self.rightx_mean = 0
+        self.left_point_source = None
+        self.right_point_source = None
+        self.catch_point_source = None
+        self.left_detect_sign = 0
+        self.right_detect_sign = 0
+        self.double_line_sign = 0
+        self.dynamic_center_x = self.img_size[0] // 2
+        self.leftx_mean_list.clear()
+        self.rightx_mean_list.clear()
+        self.x_mean_list.clear()
+        self.x_mean = None
+        self.x_mean1 = None
+        self.x_error = None
+        self.last_x_error = None
+        self.bottom_dis = 0
+        self.control_target_valid = False
+        self.error_flag = 1
+        self.last_control_mode = None
+
+    def _apply_pending_perspective(self):
+        """在主循环帧边界原子切换透视矩阵，并让视觉重新捕获车道。"""
+        with self.perspective_lock:
+            pending = self.pending_perspective
+            self.pending_perspective = None
+        if pending is None:
+            return False
+
+        matrix, matrix_inverse = pending
+        self.M = matrix
+        self.M_inverse = matrix_inverse
+        self.M_inverse_list = matrix_inverse.flatten()
+        self._reset_tracking_after_perspective()
+        debug_print("新透视矩阵已在帧边界生效，车道历史已清空")
+        return True
 
     def _select_hough_x(self, candidates, historical_fit, previous_mean):
         """按历史曲线、历史粗位置、当前中位数的顺序选择Hough候选。"""
@@ -505,6 +577,7 @@ class Bike_class:
 
     def img_preprocess(self):
         """生成用于巡线的鸟瞰图和边缘图，并屏蔽蓝色锥桶区域。"""
+        self._apply_pending_perspective()
         if self.img is None:
             return
 
@@ -1113,16 +1186,30 @@ class Bike_class:
             if self.skip_frame_times > self.initial_skip_frame_times_back / 1.5:
                 self.double_line_sign = 1
 
-            double_line_centered = (
-                abs(self.x_error1) < 20 and
+            double_line_reliable = (
                 self.double_line_sign == 1 and
                 self.control_target_valid and
                 self.left_fit_valid and
                 self.right_fit_valid and
                 self.lane_pair_valid
             )
-            if (self.skip_frame_times > self.initial_skip_frame_times_back and
-                    double_line_centered):
+            steering_centered = (
+                self.x_error1 is not None and
+                np.isfinite(self.x_error1) and
+                abs(self.x_error1) < 20
+            )
+            normal_return = (
+                self.skip_frame_times > self.initial_skip_frame_times_back and
+                double_line_reliable and
+                steering_centered
+            )
+            # 偏移已经封顶后，若双线持续可信但舵量始终未落入小阈值，
+            # 最多再等待一个过渡周期，防止状态机永久停留在回中阶段。
+            trusted_timeout = (
+                self.skip_frame_times >= self.initial_skip_frame_times_back * 2 and
+                double_line_reliable
+            )
+            if normal_return or trusted_timeout:
                 self.y = 160
                 self.double_line_sign = 0
                 self.left_detect_sign = 0
@@ -1134,8 +1221,10 @@ class Bike_class:
                 self.avoidance_state_just_entered = False
                 self.skip_block_nums += 1
                 self.skip_frame_times = 0
-                debug_print("锥桶避障完成，恢复双线中间巡线")
-                self.ser.flushOutput()
+                if trusted_timeout and not normal_return:
+                    debug_print("锥桶回中达到可信超时，按有效双线恢复中间巡线")
+                else:
+                    debug_print("锥桶避障完成，恢复双线中间巡线")
                 self.ser.write(self.bike_args.block_speedup_data)
              
 
@@ -1305,7 +1394,6 @@ class Bike_class:
             (self.x_error1 >> 8) & 0xFF,
             self.x_error1 & 0xFF,
         )
-        self.ser.flushOutput()
         self.ser.write(error_x_packdata)
         return True
 
@@ -1511,7 +1599,6 @@ class Bike_class:
             if road_sign == self.last_crossroad_sign and road_sign == 1:
                 self.catch_crossroad_time += 1
                 if self.catch_crossroad_time >= 2:
-                    self.ser.flushOutput()
                     self.ser.write(self.bike_args.crosswalk_data)
                     
                     self.wait_back_center_flag = 1
@@ -1605,19 +1692,18 @@ class Bike_class:
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
         elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
-            self.ser.flushOutput()
             self.ser.write(self.bike_args.traffic_light_start_data)
-            #self.ser.flushOutput()
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
             debug_print("连续检测到绿灯，发送启动指令")
+            return True
+        elif expected_sign == TRAFFIC_LIGHT_GREEN and self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+            return False
 
         self.catch_traffic_light_time = 0
         self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
         if expected_sign == TRAFFIC_LIGHT_RED:
-            self.ser.flushOutput()
             self.ser.write(self.bike_args.traffic_light_stop_data)
-            #self.ser.flushOutput()
             self.waiting_for_green = True
 
             self.wait_green_time = time.monotonic()
@@ -1809,9 +1895,7 @@ class Bike_class:
             self.dynamic_shift_x = self.shift_to_center_x
 
             if self.skip_block_nums == 0:
-                self.ser.flushOutput()
                 self.ser.write(self.bike_args.block_avoid_data)
-                #self.ser.flushOutput()
                 debug_print("检测到锥桶，发送减速指令")
 
             self.state = State.right if block_state == State.left else State.left
@@ -1862,6 +1946,26 @@ class Bike_class:
 
 
     # ===== 当前正式比赛任务（续） =====
+    @staticmethod
+    def _has_horizontal_line(lines, min_horizontal_span, max_angle_deg):
+        """只接受横向覆盖足够且与水平线夹角较小的Hough线段。"""
+        if lines is None:
+            return False
+        try:
+            segments = np.asarray(lines, dtype=float).reshape(-1, 4)
+        except (TypeError, ValueError):
+            return False
+
+        for x1, y1, x2, y2 in segments:
+            delta_x = abs(x2 - x1)
+            delta_y = abs(y2 - y1)
+            if delta_x < min_horizontal_span:
+                continue
+            angle_deg = float(np.degrees(np.arctan2(delta_y, delta_x)))
+            if angle_deg <= max_angle_deg:
+                return True
+        return False
+
     def img_yellow_line_detect(self):
         """在车道底部ROI中检测减速带或终点黄色横线。"""
         if (
@@ -1908,23 +2012,33 @@ class Bike_class:
 
             yellow_lines = cv2.HoughLinesP(
                 yellow_mask,
-                1,
-                np.pi / 180,
-                140,    #累加器阈值。某条候选直线至少获得 140 个投票，才会被接受
-                115,    #最小线段长度。短于 115 像素的线段会被丢弃
-                10,     #同一线段上允许的最大断裂间隔。如果两个点在同一直线方向上间隔不超过 10 像素，可以合并为同一条线段
+                rho=1,
+                theta=np.pi / 180,
+                threshold=self.bike_args.horizontal_line_hough_threshold,
+                minLineLength=self.bike_args.horizontal_line_min_length,
+                maxLineGap=self.bike_args.horizontal_line_max_gap,
             )
 
             black_lines = cv2.HoughLinesP(
                 black_mask,
-                1,
-                np.pi / 180,
-                140,
-                115,
-                10,
+                rho=1,
+                theta=np.pi / 180,
+                threshold=self.bike_args.horizontal_line_hough_threshold,
+                minLineLength=self.bike_args.horizontal_line_min_length,
+                maxLineGap=self.bike_args.horizontal_line_max_gap,
             )
 
-            return (yellow_lines is not None and len(yellow_lines) >= 1) or (self.task == TASK_SPEED_BUMP and black_lines is not None and len(black_lines) >= 1)
+            yellow_found = self._has_horizontal_line(
+                yellow_lines,
+                self.bike_args.horizontal_line_min_span,
+                self.bike_args.horizontal_line_max_angle_deg,
+            )
+            black_found = self._has_horizontal_line(
+                black_lines,
+                self.bike_args.horizontal_line_min_span,
+                self.bike_args.horizontal_line_max_angle_deg,
+            )
+            return yellow_found or (self.task == TASK_SPEED_BUMP and black_found)
         
         except Exception as e:
             debug_print(
@@ -2560,7 +2674,7 @@ class Bike_class:
         return ordered
 
     def set_perspective(self, points):
-        """校验四点、保存矩阵，并立即更新当前调试实例。"""
+        """校验并保存矩阵，交由主循环在下一帧边界安全切换。"""
         source = self.order_perspective_points(points)
         destination = np.float32(
             [
@@ -2577,14 +2691,14 @@ class Bike_class:
         matrix_inverse = np.linalg.inv(matrix)
         matrix_path = Path(__file__).resolve().with_name("perspective_M.npy")
         temporary_path = matrix_path.with_suffix(".tmp.npy")
-        np.save(temporary_path, matrix)
-        os.replace(temporary_path, matrix_path)
+        # 同一临时文件和待切换槽位均受锁保护，避免并发POST互相覆盖。
+        with self.perspective_lock:
+            np.save(temporary_path, matrix)
+            os.replace(temporary_path, matrix_path)
+            self.pending_perspective = (matrix, matrix_inverse)
 
-        self.M = matrix
-        self.M_inverse = matrix_inverse
-        self.M_inverse_list = matrix_inverse.flatten()
         ordered_points = source.astype(int).tolist()
-        debug_print(f"透视矩阵已更新，原图四点: {ordered_points}")
+        debug_print(f"透视矩阵已保存，将在下一帧生效，原图四点: {ordered_points}")
         return {
             "points": ordered_points,
             "destination": destination.astype(int).tolist(),
@@ -2596,11 +2710,21 @@ class Bike_class:
         return cv2.imwrite(file_path, debug_frame)
 
     def speed_bump_detect_task(self):
-        """检测到减速带后发送减速指令，并开始非阻塞计时。"""
-        if self.task == TASK_SPEED_BUMP and self.img_yellow_line_detect():
+        """连续确认减速带后开始非阻塞计时。"""
+        if self.task != TASK_SPEED_BUMP:
+            self.speed_bump_line_times = 0
+            return False
+
+        if self.img_yellow_line_detect():
+            self.speed_bump_line_times += 1
+        else:
+            self.speed_bump_line_times = 0
+            return False
+
+        if self.speed_bump_line_times >= self.bike_args.yellow_line_confirm_frames:
+            self.speed_bump_line_times = 0
             ## self.ser.write(self.bike_args.speed_bump_slowdown_data)
-            ## self.ser.flushOutput()
-            debug_print("检测到减速带，发送减速指令")
+            debug_print("连续检测到减速带，开始通过计时")
             self.speed_bump_slowdown_start_time = time.monotonic()
             self.task = TASK_SPRINT
             self.wait_speed_bump_clear_flag = 1
@@ -2636,25 +2760,30 @@ class Bike_class:
     def stop_line_detect_task(self):
         """把减速带之后遇到的下一处黄色横线识别为终点并停车。"""
         if self.task != TASK_STOP_LINE:
+            self.stop_line_times = 0
             return False
 
         # 必须先观察到减速带离开检测ROI，再允许同一套黄色目标检测器识别终点线。
         if self.wait_speed_bump_clear_flag == 1:
             if not self.img_yellow_line_detect():
                 self.wait_speed_bump_clear_flag = 0
+            self.stop_line_times = 0
             return False
 
-        self.stop_line_times += 1
-        if self.stop_line_times >= 1:
-            self.stop_line_times = 0
+        if self.detect_stop_line_flag == 0:
             if self.img_yellow_line_detect():
-                debug_print("检测到终点停车线，预备停车")
+                self.stop_line_times += 1
+            else:
+                self.stop_line_times = 0
+
+            if self.stop_line_times >= self.bike_args.yellow_line_confirm_frames:
+                self.stop_line_times = 0
                 self.detect_stop_line_flag = 1
                 self.detect_stop_line_current_time = time.monotonic()
+                debug_print("连续检测到终点停车线，预备停车")
 
             
         if self.detect_stop_line_flag == 1 and time.monotonic() - self.detect_stop_line_current_time >= self.detect_stop_line_time:
-            self.ser.flushOutput()
             self.ser.write(self.bike_args.stop_line)
             
             # 进入完赛状态，防止后续帧重复发送停车和转向指令。
