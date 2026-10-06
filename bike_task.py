@@ -1387,6 +1387,8 @@ class Bike_class:
             f"x_error1: {self.x_error1}",
             0.5,
         )
+
+        debug_print(f"x_error1: {self.x_error1}")
         error_x_packdata = struct.pack(
             "!BBBB",
             0xA5,
