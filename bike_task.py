@@ -37,7 +37,7 @@ debug_log_sequence = 0
 debug_log_rate_limit = {}
 debug_log_rate_limit_lock = threading.Lock()
 
-task_or_debug = 0 # 0表示比赛任务，1表示调试模式
+task_or_debug = 1 # 0表示比赛任务，1表示调试模式
 
 def debug_print(message):
 
@@ -136,7 +136,7 @@ class Bike_args:
 
         # 锥桶检测参数
         self.block_detect_y = 180
-        self.block_detect_delta_y = 80  # ROI纵向范围为[100, 180)
+        self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
         # 减速带和终点线共用的黄色横线检测参数
@@ -212,7 +212,7 @@ class Bike_class:
         self.bottom_y = 440
 
         # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
-        self.task = TASK_TRAFFIC_LIGHT
+        self.task = TASK_OBSTACLE
         self.waiting_for_green = False
 
         # 锥桶避障状态
@@ -1157,7 +1157,7 @@ class Bike_class:
         if self.side_rest_start_flag == 1:
             self.y = 370
             self.side_rest_time += 1
-            if self.side_rest_time >= 50:
+            if self.side_rest_time >= 70:
                 self.side_rest_time = 0
                 self.side_rest_start_flag = 0
                 if self.state == State.left:
@@ -1196,7 +1196,7 @@ class Bike_class:
             steering_centered = (
                 self.x_error1 is not None and
                 np.isfinite(self.x_error1) and
-                abs(self.x_error1) < 20
+                abs(self.x_error1) < 10
             )
             normal_return = (
                 self.skip_frame_times > self.initial_skip_frame_times_back and
@@ -1223,8 +1223,12 @@ class Bike_class:
                 self.skip_frame_times = 0
                 if trusted_timeout and not normal_return:
                     debug_print("锥桶回中达到可信超时，按有效双线恢复中间巡线")
+                    time.sleep(1)
                 else:
                     debug_print("锥桶避障完成，恢复双线中间巡线")
+                    time.sleep(1)
+
+                debug_print("避障完成加速")
                 self.ser.write(self.bike_args.block_speedup_data)
              
 
@@ -1263,12 +1267,12 @@ class Bike_class:
         right_ready = (
             self.state == State.right_to_center
             and self.skip_frame_times > 65
-            and abs(self.x_error1) < 20
+            and abs(self.x_error1) < 10
         )
         left_ready = (
             self.state == State.left_to_center
             and self.skip_frame_times > 75
-            and abs(self.x_error1) < 20
+            and abs(self.x_error1) < 10
         )
         if not (right_ready or left_ready):
             return
@@ -1899,8 +1903,9 @@ class Bike_class:
             if self.skip_block_nums == 0:
                 self.ser.write(self.bike_args.block_avoid_data)
                 debug_print("检测到锥桶，发送减速指令")
+                time.sleep(0.5)
 
-            self.state = State.right if block_state == State.left else State.left
+            self.state = State.left
             debug_print(f"进入锥桶避障巡线状态: {self.state}")
             self.skip_frame_times = 0
             self.side_rest_start_flag = 0
