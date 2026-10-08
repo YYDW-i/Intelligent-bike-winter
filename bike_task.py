@@ -2128,6 +2128,39 @@ class Bike_class:
             2,
         )
 
+        # 回中目标使用本帧控制实际采样的x_mean1，不把舵量映射当作目标位置，
+        # 也不使用过渡任务刚更新、将供下一帧使用的dynamic_shift_x重新计算。
+        return_target_colors = {
+            State.left_to_center: (255, 255, 0),   # 青色
+            State.right_to_center: (0, 0, 255),   # 红色
+        }
+        if (
+            self.state in return_target_colors
+            and self.control_target_valid
+            and self.x_mean1 is not None
+            and np.isfinite(self.x_mean1)
+            and 0 <= self.x_mean1 < image_width
+        ):
+            target_x = int(np.clip(round(self.x_mean1), 0, image_width - 1))
+            target_color = return_target_colors[self.state]
+            cv2.line(
+                warp_debug,
+                (target_x, guide_y_bottom),
+                (target_x, guide_y_top),
+                target_color,
+                2,
+            )
+            cv2.putText(
+                warp_debug,
+                f"{self.state.name} target x={self.x_mean1:.1f}",
+                (max(10, min(target_x + 8, image_width - 280)),
+                 max(15, guide_y_top - 12)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                target_color,
+                1,
+            )
+
         for frame, label in (
             (img_debug, "self.img"),
             (warp_debug, "self.warp_img"),

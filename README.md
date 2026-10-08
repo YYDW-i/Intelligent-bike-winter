@@ -497,6 +497,8 @@ python3 -m unittest discover -s tests -v
 | `build_debug_views()` | 当前帧有效的 `right_fit` | **二次拟合曲线** `cv2.polylines` | `(0,255,255)` | 黄色 | `warp_debug` | 只在 `right_fit_y_range` 实际观测高度内显示右车道拟合 |
 | `build_debug_views()` | 自行车当前位置参考 | **竖直直线** `cv2.line`，线宽 4 | `(255,0,255)` | 紫色 | `warp_debug` | 从 `(320,bottom_y)` 画到 `(320,y1)`，表示画面中车辆位置线 |
 | `build_debug_views()` | 最后发送转向量对应的理想基准 | **斜直线** `cv2.line`，线宽 2 | `(0,128,255)` | 橙色 | `warp_debug` | 从 `(320,bottom_y)` 指向 `(clamp(320-x_error1),y1)`；每个控制单位按 1 px 显示，仅用于方向参考，不是物理轨迹预测 |
+| `build_debug_views()` | `left_to_center` 当前控制目标位置 | **竖直直线** `cv2.line`，线宽 2，并标注状态与 x | `(255,255,0)` | 青色 | `warp_debug` | 仅在左侧回中且本帧目标有效时，以 `x_mean1` 从 `bottom_y` 画到 `y1`；表示控制采样高度的目标横坐标，不是整条拟合轨迹 |
+| `build_debug_views()` | `right_to_center` 当前控制目标位置 | **竖直直线** `cv2.line`，线宽 2，并标注状态与 x | `(0,0,255)` | 红色 | `warp_debug` | 仅在右侧回中且本帧目标有效时，以 `x_mean1` 从 `bottom_y` 画到 `y1`；目标失效时不显示 |
 | `build_debug_views()` | `self.img / self.warp_img / self.edges` 标签 | **文字** `cv2.putText` | `(0,255,0)` | 绿色 | 三个调试副本 | 标记当前调试图像类型 |
 | `build_debug_views()` | 状态与控制质量两行文字 | **文字** `cv2.putText` | `(0,0,255)` | 红色 | 三个调试副本 | 显示 state/task/error、左右当前有效性、车道宽、目标、原始/最终误差和拟合残差 |
 | `img_preprocess()` | 巡线有效区域 | **填充矩形** `cv2.rectangle` | 灰度值 `255` | 白色 | `edges_mask` | 生成 ROI 掩膜，不是直接画在摄像头画面上 |
