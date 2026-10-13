@@ -111,7 +111,7 @@ class Bike_args:
         # 阴影之下亮度阈值可以放宽
         self.blue_low = np.array([90, 120, 70])
         self.blue_upper = np.array([125, 255, 255])
-        self.yellow_low = np.array([20, 90, 100])
+        self.yellow_low = np.array([20, 40, 100])
         self.yellow_upper = np.array([35, 255, 255])
 
         self.red_low1 = np.array([0,200,220])
@@ -2126,6 +2126,16 @@ class Bike_class:
                 self.bike_args.horizontal_line_min_span,
                 self.bike_args.horizontal_line_max_angle_deg,
             )
+
+            if black_found and self.task == TASK_SPEED_BUMP:
+                debug_print("检测到黑色横线，可能是减速带")
+            
+            if yellow_found and self.task == TASK_SPEED_BUMP:
+                debug_print("检测到黄色横线，可能是减速带")
+
+            if yellow_found and self.task == TASK_STOP_LINE:
+                debug_print("检测到黄色横线，可能是终点线")
+                
             return yellow_found or (self.task == TASK_SPEED_BUMP and black_found)
         
         except Exception as e:
