@@ -159,7 +159,7 @@ class Bike_args:
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
 
         self.speed_bump_slowdown_data = self.block_avoid_data  #看到减速带减速（规则规定不减速）
-        self.speed_bump_slowdown_seconds = 10.0                #看到减速带后持续时间（默认10s后加速）
+        self.speed_bump_slowdown_seconds = 5.0                #看到减速带后持续时间（默认10s后加速）
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
@@ -203,7 +203,7 @@ class Bike_class:
         self.skip_frame_times = 0
 
         self.initial_skip_frame_times_deviate = 70
-        self.initial_skip_frame_times_back = 75
+        self.initial_skip_frame_times_back = 100
 
         self.shift_to_center_x = 0
         self.to_center_x = 0
@@ -212,7 +212,7 @@ class Bike_class:
         self.bottom_y = 440
 
         # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
-        self.task = TASK_OBSTACLE
+        self.task = TASK_SPEED_BUMP
         self.waiting_for_green = False
 
         # 锥桶避障状态
@@ -1196,7 +1196,7 @@ class Bike_class:
             steering_centered = (
                 self.x_error1 is not None and
                 np.isfinite(self.x_error1) and
-                abs(self.x_error1) < 10
+                abs(self.x_error1) < 20
             )
             normal_return = (
                 self.skip_frame_times > self.initial_skip_frame_times_back and
@@ -1223,10 +1223,10 @@ class Bike_class:
                 self.skip_frame_times = 0
                 if trusted_timeout and not normal_return:
                     debug_print("锥桶回中达到可信超时，按有效双线恢复中间巡线")
-                    time.sleep(1)
+                    time.sleep(1.5)
                 else:
                     debug_print("锥桶避障完成，恢复双线中间巡线")
-                    time.sleep(1)
+                    time.sleep(1.5)
 
                 debug_print("避障完成加速")
                 self.ser.write(self.bike_args.block_speedup_data)
@@ -1267,12 +1267,12 @@ class Bike_class:
         right_ready = (
             self.state == State.right_to_center
             and self.skip_frame_times > 65
-            and abs(self.x_error1) < 10
+            and abs(self.x_error1) < 15
         )
         left_ready = (
             self.state == State.left_to_center
             and self.skip_frame_times > 75
-            and abs(self.x_error1) < 10
+            and abs(self.x_error1) < 15
         )
         if not (right_ready or left_ready):
             return
