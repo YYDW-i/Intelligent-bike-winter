@@ -128,6 +128,7 @@ class Bike_args:
 
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
+        self.traffic_time_black_area = 200
         self.traffic_light_confirm_frames = 2
 
         # 巡线参数
@@ -1676,6 +1677,40 @@ class Bike_class:
             debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
             return TRAFFIC_LIGHT_NONE
 
+
+    def img_traffic_light_detect_time(self):
+        """配合时间检测函数检测红绿灯"""
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            traffic_hsv = cv2.cvtColor(self.img, cv2.COLOR_BGR2HSV)
+            black_mask = cv2.inRange(
+                traffic_hsv,
+                self.bike_args.black_low,
+                self.bike_args.black_upper,
+            )
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            black_mask = cv2.morphologyEx(black_mask, cv2.MORPH_OPEN, kernel)
+            black_mask = cv2.morphologyEx(black_mask, cv2.MORPH_CLOSE, kernel)
+            def max_contour_area(mask):
+                contours, _ = cv2.findContours(
+                    mask,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE,
+                )
+                return max((cv2.contourArea(contour) for contour in contours), default=0.0)
+
+            black_area = max_contour_area(black_mask)
+            min_area = self.bike_args.traffic_time_black_area
+            if black_area < min_area:
+                return TRAFFIC_LIGHT_NONE
+            else:
+                return TRAFFIC_LIGHT_RED
+        except Exception as e:
+            debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
+            return TRAFFIC_LIGHT_NONE
+
     def traffic_light_detect_task(self):
         """确认红灯后停车，再确认绿灯并通知控制端启动。"""
         if self.task != TASK_TRAFFIC_LIGHT:
@@ -1723,6 +1758,51 @@ class Bike_class:
         )
         return True
 
+    def traffic_light_detect_time(self):
+        """因参数范围内摄像头无法看到，因此以时间为准进行该任务"""
+        if self.task != TASK_TRAFFIC_LIGHT:
+            return False
+
+        if not self.waiting_for_green:
+            expected_sign = TRAFFIC_LIGHT_RED
+            traffic_light_sign = self.img_traffic_light_detect_time()
+            if traffic_light_sign == expected_sign:
+                if traffic_light_sign == self.last_traffic_light_sign:
+                    self.catch_traffic_light_time += 1
+                else:
+                    self.last_traffic_light_sign = traffic_light_sign
+                    self.catch_traffic_light_time = 1
+            else:
+                self.last_traffic_light_sign = traffic_light_sign
+                self.catch_traffic_light_time = 0
+
+        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+            return False
+        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10:
+            self.ser.write(self.bike_args.traffic_light_start_data)
+            self.waiting_for_green = False
+            self.task = TASK_OBSTACLE
+            debug_print("连续检测到绿灯，发送启动指令")
+            return True
+        elif self.waiting_for_green:
+            return False
+
+        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
+        if expected_sign == TRAFFIC_LIGHT_RED:
+            self.ser.write(self.bike_args.traffic_light_stop_data)
+            self.waiting_for_green = True
+
+            self.wait_green_time = time.monotonic()
+
+            debug_print("连续检测到红灯，发送停车指令")
+        
+        debug_print_rate_limited(
+            "traffic-light-task",
+            f"当前任务: {self.task}",
+            1.0,
+        )
+        return True
+
     def main_task(self):
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
@@ -1737,7 +1817,8 @@ class Bike_class:
             return False
 
         # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
-        self.traffic_light_detect_task()
+        # self.traffic_light_detect_task() #一个靠识别，一个靠时间
+        self.traffic_light_detect_time()
 
         # 巡线是各比赛任务的公共底层流程，不随self.task切换而关闭。
         self.img_preprocess()
