@@ -1224,10 +1224,8 @@ class Bike_class:
                 self.skip_frame_times = 0
                 if trusted_timeout and not normal_return:
                     debug_print("锥桶回中达到可信超时，按有效双线恢复中间巡线")
-                    time.sleep(1.5)
                 else:
                     debug_print("锥桶避障完成，恢复双线中间巡线")
-                    time.sleep(1.5)
 
                 debug_print("避障完成加速")
                 self.ser.write(self.bike_args.block_speedup_data)
@@ -1778,7 +1776,7 @@ class Bike_class:
 
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
             return False
-        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10:
+        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10:
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
@@ -1984,7 +1982,6 @@ class Bike_class:
             if self.skip_block_nums == 0:
                 self.ser.write(self.bike_args.block_avoid_data)
                 debug_print("检测到锥桶，发送减速指令")
-                time.sleep(0.5)
 
             self.state = State.left
             debug_print(f"进入锥桶避障巡线状态: {self.state}")
