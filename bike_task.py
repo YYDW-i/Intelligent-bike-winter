@@ -2199,7 +2199,7 @@ class Bike_class:
             black_found = black_ratio >= 0.007
 
             if black_found:
-                debug_print("检测到黑色，可能是减速带")
+                debug_print("检测到黑色，可能是停车线")
             
             if yellow_found:
                 debug_print("检测到黄色，可能是停车线")
