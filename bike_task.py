@@ -111,8 +111,8 @@ class Bike_args:
         # 阴影之下亮度阈值可以放宽
         self.blue_low = np.array([90, 120, 70])
         self.blue_upper = np.array([125, 255, 255])
-        self.yellow_low = np.array([20, 40, 100])
-        self.yellow_upper = np.array([35, 255, 255])
+        self.yellow_low = np.array([20, 10, 100])
+        self.yellow_upper = np.array([90, 255, 255])
 
         self.red_low1 = np.array([0,200,220])
         self.red_up1  = np.array([10,255,255])
@@ -141,11 +141,11 @@ class Bike_args:
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
         # 减速带和终点线共用的黄色横线检测参数
-        self.stop_line1_detect_y = 400
+        self.stop_line1_detect_y = 250
         self.horizontal_line_hough_threshold = 140
         self.horizontal_line_min_length = 115
         self.horizontal_line_max_gap = 10
-        self.horizontal_line_min_span = 115
+        self.horizontal_line_min_span = 50
         self.horizontal_line_max_angle_deg = 15
         self.yellow_line_confirm_frames = 2
 
@@ -183,7 +183,7 @@ class Bike_class:
 
         self.detect_stop_line_flag = 0  #是否检测到停车线（1是0否）
         self.detect_stop_line_current_time = 0  #检测到停车线的时间
-        self.detect_stop_line_time = 5  #从检测到停车线到发出停止信号所用的时间
+        self.detect_stop_line_time = 0.5  #从检测到停车线到发出停止信号所用的时间
 
         # 巡线状态与拟合结果
         self.state = State.center
@@ -213,7 +213,7 @@ class Bike_class:
         self.bottom_y = 440
 
         # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
-        self.task = TASK_SPEED_BUMP
+        self.task = TASK_OBSTACLE
         self.waiting_for_green = False
 
         # 锥桶避障状态
@@ -1980,6 +1980,7 @@ class Bike_class:
             self.dynamic_shift_x = self.shift_to_center_x
 
             if self.skip_block_nums == 0:
+                time.sleep(0.5)
                 self.ser.write(self.bike_args.block_avoid_data)
                 debug_print("检测到锥桶，发送减速指令")
 
@@ -2192,8 +2193,10 @@ class Bike_class:
             yellow_ratio = yellow_area / roi_area
             black_ratio = black_area / roi_area
 
-            yellow_found = yellow_ratio >= 50
-            black_found = black_ratio >= 50
+            debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
+
+            yellow_found = yellow_ratio >= 0.007
+            black_found = black_ratio >= 0.007
 
             if black_found:
                 debug_print("检测到黑色，可能是减速带")
