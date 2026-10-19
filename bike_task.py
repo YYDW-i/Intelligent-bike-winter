@@ -1682,7 +1682,11 @@ class Bike_class:
             return TRAFFIC_LIGHT_NONE
 
         try:
-            traffic_hsv = cv2.cvtColor(self.img, cv2.COLOR_BGR2HSV)
+            traffic_hsv = self.img[
+                100:300,
+                320:self.img.shape[1]
+            ]
+            traffic_hsv = cv2.cvtColor(traffic_hsv, cv2.COLOR_BGR2HSV)
             black_mask = cv2.inRange(
                 traffic_hsv,
                 self.bike_args.black_low,
@@ -1701,6 +1705,7 @@ class Bike_class:
 
             black_area = max_contour_area(black_mask)
             min_area = self.bike_args.traffic_time_black_area
+            debug_print(f"黑色区域面积: {black_area}, 最小面积阈值: {min_area}")
             if black_area < min_area:
                 return TRAFFIC_LIGHT_NONE
             else:
