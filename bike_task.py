@@ -123,8 +123,8 @@ class Bike_args:
         self.green_low = np.array([50,120,220])
         self.green_upper = np.array([80,255,255])
 
-        self.black_low = np.array([0,0,0])
-        self.black_upper = np.array([180,255,30])
+        self.black_low = np.array([100,150,100])
+        self.black_upper = np.array([110,200,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
@@ -2200,8 +2200,8 @@ class Bike_class:
 
             debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
 
-            yellow_found = yellow_ratio >= 0.007
-            black_found = black_ratio >= 0.007
+            yellow_found = yellow_ratio >= 0.07
+            black_found = black_ratio >= 0.07
 
             if black_found:
                 debug_print("检测到黑色，可能是停车线")
