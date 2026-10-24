@@ -114,11 +114,11 @@ class Bike_args:
         self.yellow_low = np.array([20, 10, 100])
         self.yellow_upper = np.array([90, 255, 255])
 
-        #self.yellow_low_stop = np.array([0, 0, 100])
-        #self.yellow_upper_stop = np.array([30, 30, 255])
+        #self.yellow_low_stop = np.array([0, 0, 100])  #下午晚的停车线
+        #self.yellow_upper_stop = np.array([30, 30, 255])  #下午晚的停车线
 
-        self.yellow_low_stop = np.array([20, 20, 200])
-        self.yellow_upper_stop = np.array([50, 100, 255])
+        self.yellow_low_stop = np.array([20, 20, 200])   #中午的停车线
+        self.yellow_upper_stop = np.array([50, 100, 255])   #中午的停车线
 
         self.red_low1 = np.array([0,200,220])
         self.red_up1  = np.array([10,255,255])
@@ -128,9 +128,9 @@ class Bike_args:
         
         self.green_low = np.array([50,120,220])
         self.green_upper = np.array([80,255,255])
-
-        #self.black_low = np.array([100,110,50])
-        #self.black_upper = np.array([110,200,150])
+ 
+        #self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
+        #self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
 
         self.black_low = np.array([80,80,35])
         self.black_upper = np.array([120,200,150])
@@ -138,12 +138,12 @@ class Bike_args:
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
 
-        #self.traffic_time_black_area = 350
-        self.traffic_time_black_area = 350
+        #self.traffic_time_black_area = 350     #中午的红绿灯黑色阈值
+        self.traffic_time_black_area = 350      #下午晚的红绿灯黑色阈值
 
-        #self.stop_yellow_area = 0.09
-        self.stop_yellow_area = 1
-
+        #self.stop_yellow_area = 0.09   # 中午的停车线面积阈值
+        self.stop_yellow_area = 1       # 下午晚的停车线面积阈值
+ 
         self.traffic_light_confirm_frames = 2
 
         # 巡线参数
@@ -155,13 +155,28 @@ class Bike_args:
         self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
-        # 减速带和终点线共用的黄色横线检测参数
+        # 减速带和停止线共用的黄色横线检测参数
         self.stop_line1_detect_y = 250
-        self.horizontal_line_hough_threshold = 140
+
+        # 减速带检测参数
+        self.horizontal_line_hough_threshold = 140  
         self.horizontal_line_min_length = 115
         self.horizontal_line_max_gap = 10
+
+        # 停止线检测参数
+        self.horizontal_stopline_hough_threshold = 100  #投票阈值
+        self.horizontal_stopline_min_length = 100  #检测到的直线至少多长
+        self.horizontal_stopline_max_gap = 20   #允许线段断开多远
+
+        # 减速带提取参数
         self.horizontal_line_min_span = 50
         self.horizontal_line_max_angle_deg = 15
+
+        # 停止线提取参数
+        self.horizontal_stopline_min_span = 50   #最小跨度
+        self.horizontal_stopline_max_angle_deg = 10   #最大角度偏差
+
+        #检测重复帧数
         self.yellow_line_confirm_frames = 2
 
         # 下位机数据包；复用关系必须在联调时与控制端确认
@@ -301,6 +316,9 @@ class Bike_class:
         self.debug_stream_interval = 0.2
         self.debug_stream_lifecycle_lock = threading.Lock()
         self.debug_stream_lock = threading.Lock()
+
+        # 保存最近一次检测合格的停车线，用于持续显示
+        self.stop_line_debug_segments = []
 
         # 以下变量和模板只供旧赛制函数使用，main_task不会读取
         self.wait_back_center_flag = 0
@@ -2204,6 +2222,15 @@ class Bike_class:
                 self.bike_args.black_upper,
             )
 
+            yellow_lines = cv2.HoughLinesP(
+                yellow_mask,
+                rho=1,
+                theta=np.pi / 180,
+                threshold=self.bike_args.horizontal_stopline_hough_threshold,
+                minLineLength=self.bike_args.horizontal_stopline_min_length,
+                maxLineGap=self.bike_args.horizontal_stopline_max_gap,
+            )
+
             yellow_area = cv2.countNonZero(yellow_mask)
             black_area = cv2.countNonZero(black_mask)
 
@@ -2214,7 +2241,53 @@ class Bike_class:
 
             debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
 
-            yellow_found = yellow_ratio >= self.stop_yellow_area
+            #yellow_found = yellow_ratio >= self.stop_yellow_area
+
+            yellow_found = self._has_horizontal_line(
+                yellow_lines,
+                self.bike_args.horizontal_stopline_min_span,
+                self.bike_args.horizontal_stopline_max_angle_deg,
+            )
+
+            
+            # 保存本帧检测合格的黄色水平直线
+            valid_lines = []
+
+            if yellow_lines is not None:
+                for line in yellow_lines:
+                    x1, y1, x2, y2 = map(int, line[0])
+
+                    # 计算水平跨度
+                    span = abs(x2 - x1)
+
+                    # 计算直线与水平方向的夹角
+                    angle = np.degrees(
+                        np.arctan2(abs(y2 - y1), span)
+                    )
+
+                    # 与 _has_horizontal_line 使用相同的筛选条件
+                    if (
+                        span >= self.bike_args.horizontal_stopline_min_span
+                        and angle <= self.bike_args.horizontal_stopline_max_angle_deg
+                    ):
+                        # 将ROI局部坐标转换为原图坐标
+                        offset_x = int(stop_line_detect_leftx)
+                        offset_y = int(self.bike_args.stop_line1_detect_y)
+
+                        valid_lines.append((
+                            x1 + offset_x,
+                            y1 + offset_y,
+                            x2 + offset_x,
+                            y2 + offset_y
+                        ))
+
+            # 只有检测到合格直线时，才更新保存的坐标
+            # 没检测到时保留上次结果，避免粉色线闪一下就消失
+            if valid_lines:
+                self.stop_line_debug_segments = valid_lines
+
+
+
             black_found = black_ratio >= self.stop_yellow_area
 
             if black_found:
@@ -2248,6 +2321,20 @@ class Bike_class:
         img_debug = prepare_frame(self.img)
         warp_debug = prepare_frame(self.warp_img)
         edges_debug = prepare_frame(self.edges)
+
+        
+        # ======== 绘制停车线检测结果（粉色） ========
+        for x1, y1, x2, y2 in self.stop_line_debug_segments:
+            cv2.line(
+                img_debug,
+                (x1, y1),
+                (x2, y2),
+                (147, 20, 255),  # OpenCV BGR，深粉色
+                4,               # 线宽4像素
+                cv2.LINE_AA      # 抗锯齿
+            )
+        # ==========================================
+
 
         for lane_fit, fit_valid, y_range, color in (
             (
