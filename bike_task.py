@@ -114,6 +114,12 @@ class Bike_args:
         self.yellow_low = np.array([20, 10, 100])
         self.yellow_upper = np.array([90, 255, 255])
 
+        #self.yellow_low_stop = np.array([0, 0, 100])
+        #self.yellow_upper_stop = np.array([30, 30, 255])
+
+        self.yellow_low_stop = np.array([20, 20, 200])
+        self.yellow_upper_stop = np.array([50, 100, 255])
+
         self.red_low1 = np.array([0,200,220])
         self.red_up1  = np.array([10,255,255])
 
@@ -123,12 +129,21 @@ class Bike_args:
         self.green_low = np.array([50,120,220])
         self.green_upper = np.array([80,255,255])
 
-        self.black_low = np.array([100,150,100])
-        self.black_upper = np.array([110,200,150])
+        #self.black_low = np.array([100,110,50])
+        #self.black_upper = np.array([110,200,150])
+
+        self.black_low = np.array([80,80,35])
+        self.black_upper = np.array([120,200,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 100
-        self.traffic_time_black_area = 200
+
+        #self.traffic_time_black_area = 350
+        self.traffic_time_black_area = 350
+
+        #self.stop_yellow_area = 0.09
+        self.stop_yellow_area = 1
+
         self.traffic_light_confirm_frames = 2
 
         # 巡线参数
@@ -136,7 +151,7 @@ class Bike_args:
         self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
         # 锥桶检测参数
-        self.block_detect_y = 180
+        self.block_detect_y = 160
         self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
@@ -203,7 +218,7 @@ class Bike_class:
         self.lane_pair_valid = False
         self.skip_frame_times = 0
 
-        self.initial_skip_frame_times_deviate = 70
+        self.initial_skip_frame_times_deviate = 120
         self.initial_skip_frame_times_back = 100
 
         self.shift_to_center_x = 0
@@ -213,7 +228,7 @@ class Bike_class:
         self.bottom_y = 440
 
         # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
-        self.task = TASK_OBSTACLE
+        self.task = TASK_STOP_LINE
         self.waiting_for_green = False
 
         # 锥桶避障状态
@@ -1356,7 +1371,6 @@ class Bike_class:
             or not self.control_target_valid
             or self.x_error is None
             or not np.isfinite(self.x_error)
-            or self.waiting_for_green
             or self.task == TASK_FINISHED
         ):
             return False
@@ -1781,7 +1795,7 @@ class Bike_class:
 
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
             return False
-        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10:
+        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10+1:
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
@@ -2180,8 +2194,8 @@ class Bike_class:
             )
             yellow_mask = cv2.inRange(
                 stop_line_hsv_img,
-                self.bike_args.yellow_low,
-                self.bike_args.yellow_upper,
+                self.bike_args.yellow_low_stop,
+                self.bike_args.yellow_upper_stop,
             )
 
             black_mask = cv2.inRange(
@@ -2200,8 +2214,8 @@ class Bike_class:
 
             debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
 
-            yellow_found = yellow_ratio >= 0.07
-            black_found = black_ratio >= 0.07
+            yellow_found = yellow_ratio >= self.stop_yellow_area
+            black_found = black_ratio >= self.stop_yellow_area
 
             if black_found:
                 debug_print("检测到黑色，可能是停车线")
