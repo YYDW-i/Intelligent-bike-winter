@@ -1,0 +1,1285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>无人自行车视觉标注调试台</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1018;
+      --panel: #131b27;
+      --panel-2: #192433;
+      --line: #2c3a4d;
+      --text: #eef4ff;
+      --muted: #93a4ba;
+      --accent: #42d3a5;
+      --danger: #ff6b78;
+    }
+
+    #logBox {
+      height: 220px;
+      overflow-y: auto;
+      padding: 10px;
+      color: #80f6ac;
+      background: #080d12;
+      border: 1px solid #263445;
+      border-radius: 8px;
+      font: 12px/1.55 Consolas, monospace;
+      scrollbar-gutter: stable;
+    }
+
+    .log-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .log-line + .log-line { margin-top: 2px; }
+    .log-placeholder { color: var(--muted); }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-width: 320px;
+      min-height: 100vh;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 15% 0%, #17304a 0, transparent 32rem),
+        var(--bg);
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+
+    button, input, select { font: inherit; }
+
+    button, select, input[type="number"], input[type="text"] {
+      min-height: 38px;
+      color: var(--text);
+      background: #0e1621;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    button {
+      padding: 0 14px;
+      cursor: pointer;
+    }
+
+    button:hover { border-color: var(--accent); }
+    button.active, button.primary {
+      color: #07120f;
+      background: var(--accent);
+      border-color: var(--accent);
+      font-weight: 700;
+    }
+
+    button.danger { color: #ffd9dd; border-color: #6f3540; }
+    button:disabled { cursor: not-allowed; opacity: .45; }
+
+    input[type="number"], input[type="text"], select {
+      width: 100%;
+      padding: 7px 9px;
+    }
+
+    input[type="color"] {
+      width: 48px;
+      height: 38px;
+      padding: 2px;
+      background: #0e1621;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    .app { width: min(1500px, 100%); margin: 0 auto; padding: 22px; }
+    .header { display: flex; gap: 18px; align-items: end; justify-content: space-between; }
+    h1 { margin: 0; font-size: clamp(23px, 3vw, 34px); }
+    .subtitle { margin: 7px 0 0; color: var(--muted); }
+
+    .status {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 9px 12px;
+      white-space: nowrap;
+      background: rgba(19, 27, 39, .85);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+    }
+
+    .status-dot { width: 9px; height: 9px; border-radius: 50%; background: #f2b84b; }
+    .status-dot.online { background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+    .status-dot.offline { background: var(--danger); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 390px;
+      gap: 18px;
+      margin-top: 18px;
+      align-items: start;
+    }
+
+    .card {
+      padding: 16px;
+      background: rgba(19, 27, 39, .94);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      box-shadow: 0 16px 45px rgba(0, 0, 0, .22);
+    }
+
+    .toolbar { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 12px; }
+    .toolbar select { width: auto; min-width: 160px; }
+
+    .perspective-status {
+      min-height: 22px;
+      margin: -2px 0 10px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .perspective-status.success { color: var(--accent); }
+    .perspective-status.error { color: var(--danger); }
+
+    .stage-wrap { width: min(100%, 960px); margin: 0 auto; }
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      overflow: hidden;
+      background: #03070c;
+      border: 1px solid #41526a;
+      border-radius: 10px;
+      cursor: crosshair;
+      touch-action: none;
+      user-select: none;
+    }
+
+    #stream {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: fill;
+      pointer-events: none;
+    }
+
+    #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
+    .readout {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      justify-content: space-between;
+      margin-top: 10px;
+      color: var(--muted);
+      font-family: Consolas, monospace;
+      font-size: 14px;
+    }
+
+    .hint {
+      margin: 13px 0 0;
+      padding: 11px 12px;
+      color: #b9c7d8;
+      background: #0e1621;
+      border-left: 3px solid var(--accent);
+      border-radius: 7px;
+      line-height: 1.55;
+    }
+
+    .side { display: grid; gap: 14px; }
+    .section-title { margin: 0 0 11px; font-size: 16px; }
+    .section-heading { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+    .section-heading .section-title { margin-bottom: 11px; }
+    .section-meta { margin-bottom: 11px; color: var(--muted); font-size: 12px; }
+    .telemetry-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .telemetry-item {
+      min-width: 0;
+      padding: 12px;
+      background: #0e1621;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+    }
+    .telemetry-label { color: var(--muted); font: 12px Consolas, monospace; }
+    .telemetry-value {
+      margin-top: 5px;
+      overflow: hidden;
+      color: var(--accent);
+      font: 700 24px/1.2 Consolas, monospace;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .telemetry-detail { margin-top: 5px; color: var(--muted); font-size: 12px; }
+    .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+    .field label { display: block; margin: 0 0 5px; color: var(--muted); font-size: 13px; }
+    .field.wide { grid-column: 1 / -1; }
+    .style-row { display: flex; gap: 9px; align-items: end; }
+    .style-row .field { flex: 1; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+    .annotation-list { display: grid; gap: 8px; max-height: 310px; overflow: auto; }
+    .annotation-empty { color: var(--muted); padding: 18px 4px; text-align: center; }
+    .annotation-item {
+      display: grid;
+      grid-template-columns: 10px minmax(0, 1fr) auto;
+      gap: 9px;
+      align-items: center;
+      padding: 9px;
+      background: #0e1621;
+      border: 1px solid transparent;
+      border-radius: 8px;
+    }
+    .annotation-item.selected { border-color: var(--accent); }
+    .annotation-color { width: 8px; height: 36px; border-radius: 999px; }
+    .annotation-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .annotation-meta { margin-top: 3px; color: var(--muted); font: 12px Consolas, monospace; }
+    .mini-actions { display: flex; gap: 5px; }
+    .mini-actions button { min-height: 30px; padding: 0 8px; font-size: 12px; }
+
+    .footer-note { margin-top: 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+
+    @media (max-width: 1050px) {
+      .layout { grid-template-columns: 1fr; }
+      .side { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .side .card { min-width: 0; }
+    }
+
+    @media (max-width: 700px) {
+      .app { padding: 13px; }
+      .header { align-items: start; flex-direction: column; }
+      .side { grid-template-columns: 1fr; }
+      .toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .toolbar > * { width: 100%; min-width: 0; }
+      .toolbar select { grid-column: 1 / -1; width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div>
+        <h1>无人自行车视觉标注调试台</h1>
+        <p class="subtitle">画布坐标固定为 640×480，与 bike_task.py 图像坐标一一对应。</p>
+      </div>
+      <div class="status" aria-live="polite">
+        <span id="statusDot" class="status-dot"></span>
+        <span id="streamStatus">等待视频流</span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <section class="card">
+        <div class="toolbar">
+          <select id="viewSelect" aria-label="调试视图">
+            <option value="0">相机处理图（self.img）</option>
+            <option value="1">鸟瞰图（self.warp_img）</option>
+            <option value="2">边缘图（self.edges）</option>
+          </select>
+          <button type="button" class="tool active" data-tool="line">直线</button>
+          <button type="button" class="tool" data-tool="rect">方框</button>
+          <button type="button" class="tool" data-tool="crosshair">十字线</button>
+          <button type="button" class="tool" data-tool="perspective">透视标定</button>
+          <button type="button" id="gridToggle" class="active">坐标网格</button>
+          <button type="button" id="cursorToggle" class="active">光标十字</button>
+          <button type="button" id="savePerspective" disabled>生成透视矩阵</button>
+          <button type="button" id="clearPerspective">清空四点</button>
+        </div>
+        <div id="perspectiveStatus" class="perspective-status" aria-live="polite"></div>
+
+        <div class="stage-wrap">
+          <div id="stage" class="stage">
+            <img id="stream" alt="无人自行车实时调试画面">
+            <canvas id="overlay" width="640" height="480"></canvas>
+          </div>
+          <div class="readout">
+            <span id="cursorPosition">光标：(—, —)</span>
+
+            <span id="bgrValue">
+                BGR：(—, —, —)
+            </span>
+
+            <span id="hsvValue">
+                HSV：(—, —, —)
+            </span>
+
+            <span id="dragMeasure">测量：—</span>
+            <span>范围：x=0～639，y=0～479</span>
+          </div>
+        </div>
+
+        <p class="hint">
+          单击画面会固定显示该点的 BGR/HSV；拖动可填写坐标，松开后点击“添加标注”，也可直接输入整数坐标。
+          方框显示宽高，直线显示 Δx、Δy 和长度。所有标注只保存在当前浏览器，不会写入正式视觉帧。
+        </p>
+      </section>
+
+      <aside class="side">
+        <section class="card">
+          <div class="section-heading">
+            <h2 class="section-title">关键变量</h2>
+            <span id="telemetryStatus" class="section-meta">等待数据</span>
+          </div>
+          <div class="telemetry-grid">
+            <div class="telemetry-item">
+              <div class="telemetry-label">self.x_error1</div>
+              <div id="xErrorValue" class="telemetry-value">—</div>
+              <div class="telemetry-detail">最终转向控制量</div>
+            </div>
+            <div class="telemetry-item">
+              <div class="telemetry-label">task</div>
+              <div id="taskValue" class="telemetry-value">—</div>
+              <div id="taskDetail" class="telemetry-detail">当前任务阶段</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-heading">
+            <h2 class="section-title">运行日志</h2>
+            <span id="logStatus" class="section-meta">正在连接</span>
+          </div>
+          <div id="logBox" role="log" aria-live="off">
+            <div class="log-placeholder">暂无日志</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2 class="section-title">严格坐标</h2>
+          <div class="fields">
+            <div class="field"><label for="x1">x1</label><input id="x1" type="number" min="0" max="639" value="100"></div>
+            <div class="field"><label for="y1">y1</label><input id="y1" type="number" min="0" max="479" value="100"></div>
+            <div class="field endpoint"><label for="x2">x2</label><input id="x2" type="number" min="0" max="639" value="300"></div>
+            <div class="field endpoint"><label for="y2">y2</label><input id="y2" type="number" min="0" max="479" value="300"></div>
+            <div class="field wide"><label for="label">标注名称</label><input id="label" type="text" maxlength="40" placeholder="例如：锥桶 ROI 左边界"></div>
+          </div>
+          <div class="style-row">
+            <div class="field"><label for="color">颜色</label><input id="color" type="color" value="#42d3a5"></div>
+            <div class="field"><label for="lineWidth">线宽</label><input id="lineWidth" type="number" min="1" max="12" value="2"></div>
+          </div>
+          <div class="actions">
+            <button type="button" id="saveAnnotation" class="primary">添加标注</button>
+            <button type="button" id="cancelEdit" hidden>取消编辑</button>
+            <button type="button" id="undo">撤销</button>
+            <button type="button" id="clearView" class="danger">清空当前视图</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2 class="section-title">当前视图标注</h2>
+          <div id="annotationList" class="annotation-list"></div>
+          <div class="actions">
+            <button type="button" id="copyOpenCv">复制 OpenCV 代码</button>
+            <button type="button" id="exportJson">导出 JSON</button>
+            <button type="button" id="importJson">导入 JSON</button>
+            <input id="importFile" type="file" accept="application/json,.json" hidden>
+          </div>
+          <p class="footer-note">
+            视图切换不会改变坐标原点。导出的 JSON 包含视图、类型、端点、颜色和线宽，方便保存一组现场调参基准。
+          </p>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    "use strict";
+
+    const WIDTH = 640;
+    const HEIGHT = 480;
+    const STORAGE_KEY = "bike-debug-annotations-v1";
+    const viewNames = ["相机处理图", "鸟瞰图", "边缘图"];
+    const typeNames = { line: "直线", rect: "方框", crosshair: "十字线" };
+    const taskNames = {
+      0: "红绿灯",
+      1: "锥桶避障",
+      2: "减速带",
+      3: "冲刺计时",
+      4: "终点线",
+      5: "已完成",
+    };
+
+    const stream = document.querySelector("#stream");
+    const logBox = document.querySelector("#logBox");
+    const logStatus = document.querySelector("#logStatus");
+    const stage = document.querySelector("#stage");
+    const canvas = document.querySelector("#overlay");
+    const context = canvas.getContext("2d");
+    const viewSelect = document.querySelector("#viewSelect");
+    const statusDot = document.querySelector("#statusDot");
+    const streamStatus = document.querySelector("#streamStatus");
+    const cursorPosition = document.querySelector("#cursorPosition");
+    const dragMeasure = document.querySelector("#dragMeasure");
+    const bgrValue = document.querySelector("#bgrValue");
+    const hsvValue = document.querySelector("#hsvValue");
+    const xErrorValue = document.querySelector("#xErrorValue");
+    const taskValue = document.querySelector("#taskValue");
+    const taskDetail = document.querySelector("#taskDetail");
+    const telemetryStatus = document.querySelector("#telemetryStatus");
+    const perspectiveStatus = document.querySelector("#perspectiveStatus");
+    const savePerspectiveButton = document.querySelector("#savePerspective");
+    const clearPerspectiveButton = document.querySelector("#clearPerspective");
+
+    const annotationList = document.querySelector("#annotationList");
+    const saveButton = document.querySelector("#saveAnnotation");
+    const cancelEditButton = document.querySelector("#cancelEdit");
+
+    const fields = {
+      x1: document.querySelector("#x1"),
+      y1: document.querySelector("#y1"),
+      x2: document.querySelector("#x2"),
+      y2: document.querySelector("#y2"),
+      label: document.querySelector("#label"),
+      color: document.querySelector("#color"),
+      width: document.querySelector("#lineWidth"),
+    };
+
+    let activeTool = "line";
+    let showGrid = true;
+    let showCursor = true;
+    let cursor = null;
+    let dragStart = null;
+    let pixelRequestController = null;
+    let dragCurrent = null;
+    let editingId = null;
+    let annotations = loadAnnotations();
+    let perspectivePoints = [];
+    let perspectiveApiAvailable = false;
+    let logCursor = 0;
+    let streamView = 0;
+    let streamReady = false;
+    let streamStale = false;
+    let streamPaused = document.hidden;
+    let streamReconnectTimer = null;
+    let streamReconnectDelay = 1000;
+    let apiConnected = false;
+    let telemetryFailures = 0;
+    let telemetryPollDelay = 500;
+    let logPollDelay = 1000;
+
+    function clampInteger(value, min, max) {
+      const number = Number.parseInt(value, 10);
+      if (!Number.isFinite(number)) return min;
+      return Math.max(min, Math.min(max, number));
+    }
+
+    function currentView() {
+      return Number.parseInt(viewSelect.value, 10);
+    }
+
+    function pointFromEvent(event) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: clampInteger(Math.round((event.clientX - rect.left) * WIDTH / rect.width), 0, WIDTH - 1),
+        y: clampInteger(Math.round((event.clientY - rect.top) * HEIGHT / rect.height), 0, HEIGHT - 1),
+      };
+    }
+
+    async function fetchJsonWithTimeout(
+      url,
+      options = {},
+      timeoutMs = 2000,
+      actionName = "请求",
+    ) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        return await readJsonResponse(response, actionName);
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+
+    async function updatePixelColor(point) {
+      if (pixelRequestController) pixelRequestController.abort();
+      const controller = new AbortController();
+      pixelRequestController = controller;
+      const queriedView = currentView();
+      const timeout = window.setTimeout(() => controller.abort(), 2000);
+      try {
+        const response = await fetch(
+          `/pixel?view=${queriedView}&x=${point.x}&y=${point.y}`,
+          {
+            cache: "no-store",
+            signal: controller.signal,
+          }
+        );
+        const data = await readJsonResponse(response, "像素取色");
+        if (controller.signal.aborted || queriedView !== currentView()) return;
+        const bgr = data.bgr || [data.rgb[2], data.rgb[1], data.rgb[0]];
+        bgrValue.textContent =
+          `BGR：(${bgr[0]}, ${bgr[1]}, ${bgr[2]})`;
+
+        hsvValue.textContent =
+          `HSV：(${data.hsv[0]}, ${data.hsv[1]}, ${data.hsv[2]})`;
+      } catch (error) {
+        if (error.name === "AbortError") return;
+        bgrValue.textContent = "BGR：(读取失败)";
+        hsvValue.textContent = "HSV：(—, —, —)";
+      } finally {
+        window.clearTimeout(timeout);
+        if (pixelRequestController === controller) pixelRequestController = null;
+      }
+    }
+
+    function orderPerspectivePoints(points) {
+      const byY = points.map((point) => [...point]).sort((a, b) => a[1] - b[1]);
+      const top = byY.slice(0, 2).sort((a, b) => a[0] - b[0]);
+      const bottom = byY.slice(2).sort((a, b) => a[0] - b[0]);
+      return [...top, ...bottom];
+    }
+
+    function updatePerspectiveControls(message = "", tone = "") {
+      savePerspectiveButton.disabled = perspectivePoints.length !== 4;
+      perspectiveStatus.className = `perspective-status${tone ? ` ${tone}` : ""}`;
+      if (message) {
+        perspectiveStatus.textContent = message;
+      } else if (activeTool === "perspective") {
+        perspectiveStatus.textContent = perspectiveApiAvailable
+          ? `请在相机图点击赛道四角（已选 ${perspectivePoints.length}/4），顺序不限。`
+          : `接口正在恢复（已选 ${perspectivePoints.length}/4）；选满后仍可点击生成并重试。`;
+      } else {
+        perspectiveStatus.textContent = "";
+      }
+    }
+
+    async function readJsonResponse(response, actionName) {
+      const responseText = await response.text();
+      let payload;
+      try {
+        payload = JSON.parse(responseText);
+      } catch (error) {
+        const returnedHtml = responseText.trimStart().startsWith("<");
+        if (returnedHtml) {
+          throw new Error(
+            `${actionName}接口返回了 HTML（HTTP ${response.status}）。` +
+            "请设置 task_or_debug=1，通过 bike_task.py 的 8000 端口打开页面，并重启 Python 进程后刷新。"
+          );
+        }
+        throw new Error(`${actionName}接口返回了无效数据（HTTP ${response.status}）。`);
+      }
+      if (!response.ok) {
+        throw new Error(payload.error || `${actionName}失败（HTTP ${response.status}）`);
+      }
+      return payload;
+    }
+
+    function normalizeFields() {
+      fields.x1.value = clampInteger(fields.x1.value, 0, WIDTH - 1);
+      fields.y1.value = clampInteger(fields.y1.value, 0, HEIGHT - 1);
+      fields.x2.value = clampInteger(fields.x2.value, 0, WIDTH - 1);
+      fields.y2.value = clampInteger(fields.y2.value, 0, HEIGHT - 1);
+      fields.width.value = clampInteger(fields.width.value, 1, 12);
+    }
+
+    function loadAnnotations() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function persistAnnotations() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(annotations));
+    }
+
+    function drawGrid() {
+      if (!showGrid) return;
+      context.save();
+      context.lineWidth = 1;
+      context.font = "11px Consolas";
+      for (let x = 0; x <= WIDTH; x += 20) {
+        const major = x % 100 === 0;
+        context.strokeStyle = major ? "rgba(255,255,255,.28)" : "rgba(255,255,255,.10)";
+        context.beginPath();
+        context.moveTo(x + .5, 0);
+        context.lineTo(x + .5, HEIGHT);
+        context.stroke();
+        if (major && x < WIDTH) {
+          context.fillStyle = "rgba(255,255,255,.75)";
+          context.fillText(String(x), x + 4, 15);
+        }
+      }
+      for (let y = 0; y <= HEIGHT; y += 20) {
+        const major = y % 100 === 0;
+        context.strokeStyle = major ? "rgba(255,255,255,.28)" : "rgba(255,255,255,.10)";
+        context.beginPath();
+        context.moveTo(0, y + .5);
+        context.lineTo(WIDTH, y + .5);
+        context.stroke();
+        if (major && y > 0 && y < HEIGHT) {
+          context.fillStyle = "rgba(255,255,255,.75)";
+          context.fillText(String(y), 4, y - 4);
+        }
+      }
+      context.restore();
+    }
+
+    function annotationMeasure(annotation) {
+      const dx = annotation.x2 - annotation.x1;
+      const dy = annotation.y2 - annotation.y1;
+      if (annotation.type === "rect") {
+        return `宽=${Math.abs(dx)} 高=${Math.abs(dy)}`;
+      }
+      if (annotation.type === "crosshair") {
+        return `x=${annotation.x1} y=${annotation.y1}`;
+      }
+      return `Δx=${dx} Δy=${dy} 长=${Math.hypot(dx, dy).toFixed(1)}`;
+    }
+
+    function drawAnnotation(annotation, preview = false) {
+      if (annotation.hidden) return;
+      context.save();
+      context.strokeStyle = annotation.color;
+      context.fillStyle = annotation.color;
+      context.lineWidth = annotation.width;
+      context.setLineDash(preview ? [7, 5] : []);
+
+      if (annotation.type === "rect") {
+        context.strokeRect(
+          annotation.x1,
+          annotation.y1,
+          annotation.x2 - annotation.x1,
+          annotation.y2 - annotation.y1,
+        );
+      } else if (annotation.type === "crosshair") {
+        context.beginPath();
+        context.moveTo(annotation.x1, 0);
+        context.lineTo(annotation.x1, HEIGHT);
+        context.moveTo(0, annotation.y1);
+        context.lineTo(WIDTH, annotation.y1);
+        context.stroke();
+      } else {
+        context.beginPath();
+        context.moveTo(annotation.x1, annotation.y1);
+        context.lineTo(annotation.x2, annotation.y2);
+        context.stroke();
+      }
+
+      const label = annotation.label || typeNames[annotation.type];
+      const text = `${label}  ${annotationMeasure(annotation)}`;
+      const labelX = Math.max(4, Math.min(WIDTH - 260, Math.min(annotation.x1, annotation.x2) + 5));
+      const labelY = Math.max(16, Math.min(HEIGHT - 5, Math.min(annotation.y1, annotation.y2) - 6));
+      context.font = "13px Consolas, Microsoft YaHei";
+      context.lineWidth = 3;
+      context.strokeStyle = "rgba(0,0,0,.8)";
+      context.strokeText(text, labelX, labelY);
+      context.fillStyle = annotation.color;
+      context.fillText(text, labelX, labelY);
+      context.restore();
+    }
+
+    function draftAnnotation() {
+      normalizeFields();
+      return {
+        id: editingId || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        view: currentView(),
+        type: activeTool,
+        x1: Number(fields.x1.value),
+        y1: Number(fields.y1.value),
+        x2: Number(fields.x2.value),
+        y2: Number(fields.y2.value),
+        label: fields.label.value.trim(),
+        color: fields.color.value,
+        width: Number(fields.width.value),
+        hidden: false,
+      };
+    }
+
+    function draw() {
+      context.clearRect(0, 0, WIDTH, HEIGHT);
+      drawGrid();
+      annotations
+        .filter((annotation) => annotation.view === currentView())
+        .forEach((annotation) => drawAnnotation(annotation));
+
+      if (dragStart && dragCurrent) {
+        drawAnnotation({
+          ...draftAnnotation(),
+          x1: dragStart.x,
+          y1: dragStart.y,
+          x2: dragCurrent.x,
+          y2: dragCurrent.y,
+        }, true);
+      }
+
+      if (showCursor && cursor) {
+        context.save();
+        context.strokeStyle = "rgba(255,255,255,.7)";
+        context.lineWidth = 1;
+        context.setLineDash([3, 4]);
+        context.beginPath();
+        context.moveTo(cursor.x + .5, 0);
+        context.lineTo(cursor.x + .5, HEIGHT);
+        context.moveTo(0, cursor.y + .5);
+        context.lineTo(WIDTH, cursor.y + .5);
+        context.stroke();
+        context.restore();
+      }
+      if (perspectivePoints.length === 4) {
+        const [topLeft, topRight, bottomLeft, bottomRight] = perspectivePoints;
+        context.save();
+        context.beginPath();
+        context.moveTo(...topLeft);
+        context.lineTo(...topRight);
+        context.lineTo(...bottomRight);
+        context.lineTo(...bottomLeft);
+        context.closePath();
+        context.strokeStyle = "#ffcf4a";
+        context.lineWidth = 2;
+        context.setLineDash([8, 5]);
+        context.stroke();
+        context.restore();
+      }
+
+      const perspectiveLabels = perspectivePoints.length === 4
+        ? ["左上", "右上", "左下", "右下"]
+        : perspectivePoints.map((_, index) => `P${index + 1}`);
+      perspectivePoints.forEach((point, index) => {
+        context.save();
+        context.beginPath();
+        context.arc(point[0], point[1], 7, 0, Math.PI * 2);
+        context.fillStyle = "#ffcf4a";
+        context.fill();
+        context.strokeStyle = "#ff6b78";
+        context.lineWidth = 2;
+        context.stroke();
+        context.font = "13px Microsoft YaHei, sans-serif";
+        context.strokeStyle = "rgba(0,0,0,.9)";
+        context.lineWidth = 3;
+        context.strokeText(perspectiveLabels[index], point[0] + 10, point[1]);
+        context.fillStyle = "#fff3b8";
+        context.fillText(perspectiveLabels[index], point[0] + 10, point[1]);
+        context.restore();
+      });
+    }
+
+    function renderList() {
+      const visible = annotations.filter((annotation) => annotation.view === currentView());
+      annotationList.replaceChildren();
+      if (visible.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "annotation-empty";
+        empty.textContent = "当前视图还没有标注";
+        annotationList.append(empty);
+        return;
+      }
+
+      visible.forEach((annotation) => {
+        const item = document.createElement("div");
+        item.className = `annotation-item${editingId === annotation.id ? " selected" : ""}`;
+        const color = document.createElement("span");
+        color.className = "annotation-color";
+        color.style.background = annotation.color;
+
+        const description = document.createElement("div");
+        const name = document.createElement("div");
+        name.className = "annotation-name";
+        name.textContent = annotation.label || typeNames[annotation.type];
+        const meta = document.createElement("div");
+        meta.className = "annotation-meta";
+        meta.textContent = `${typeNames[annotation.type]} (${annotation.x1},${annotation.y1}) → (${annotation.x2},${annotation.y2}) · ${annotationMeasure(annotation)}`;
+        description.append(name, meta);
+
+        const actions = document.createElement("div");
+        actions.className = "mini-actions";
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.textContent = "编辑";
+        edit.addEventListener("click", () => beginEdit(annotation.id));
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.textContent = annotation.hidden ? "显示" : "隐藏";
+        toggle.addEventListener("click", () => toggleAnnotation(annotation.id));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "删除";
+        remove.addEventListener("click", () => removeAnnotation(annotation.id));
+        actions.append(edit, toggle, remove);
+        item.append(color, description, actions);
+        annotationList.append(item);
+      });
+    }
+
+    function setTool(tool) {
+      const enteringPerspective = tool === "perspective" && activeTool !== "perspective";
+      activeTool = tool;
+      if (enteringPerspective) {
+        perspectivePoints = [];
+        viewSelect.value = "0";
+        setView(0);
+      }
+      viewSelect.disabled = tool === "perspective";
+      document.querySelectorAll(".tool").forEach((button) => {
+        button.classList.toggle("active", button.dataset.tool === tool);
+      });
+      document.querySelectorAll(".endpoint").forEach((element) => {
+        element.style.opacity = tool === "crosshair" ? ".45" : "1";
+      });
+      updatePerspectiveControls();
+      draw();
+    }
+
+    function saveAnnotation() {
+      const annotation = draftAnnotation();
+      if (editingId) {
+        const index = annotations.findIndex((item) => item.id === editingId);
+        if (index >= 0) annotations[index] = annotation;
+      } else {
+        annotations.push(annotation);
+      }
+      finishEdit();
+      persistAnnotations();
+      renderList();
+      draw();
+    }
+
+    function beginEdit(id) {
+      const annotation = annotations.find((item) => item.id === id);
+      if (!annotation) return;
+      editingId = id;
+      setTool(annotation.type);
+      fields.x1.value = annotation.x1;
+      fields.y1.value = annotation.y1;
+      fields.x2.value = annotation.x2;
+      fields.y2.value = annotation.y2;
+      fields.label.value = annotation.label;
+      fields.color.value = annotation.color;
+      fields.width.value = annotation.width;
+      saveButton.textContent = "保存修改";
+      cancelEditButton.hidden = false;
+      renderList();
+      draw();
+    }
+
+    function finishEdit() {
+      editingId = null;
+      saveButton.textContent = "添加标注";
+      cancelEditButton.hidden = true;
+    }
+
+    function toggleAnnotation(id) {
+      const annotation = annotations.find((item) => item.id === id);
+      if (!annotation) return;
+      annotation.hidden = !annotation.hidden;
+      persistAnnotations();
+      renderList();
+      draw();
+    }
+
+    function removeAnnotation(id) {
+      annotations = annotations.filter((item) => item.id !== id);
+      if (editingId === id) finishEdit();
+      persistAnnotations();
+      renderList();
+      draw();
+    }
+
+    function renderConnectionStatus() {
+      if (streamPaused) {
+        statusDot.className = "status-dot";
+        streamStatus.textContent = "页面在后台，视频流已暂停";
+        return;
+      }
+      if (!apiConnected) {
+        statusDot.className = telemetryFailures >= 3
+          ? "status-dot offline"
+          : "status-dot";
+        streamStatus.textContent = telemetryFailures >= 3
+          ? "调试服务未连接"
+          : "正在连接调试服务";
+        return;
+      }
+      statusDot.className = streamReady ? "status-dot online" : "status-dot";
+      if (streamReady && streamStale) {
+        streamStatus.textContent = "视频流已连接，服务端图像生成暂停";
+      } else {
+        streamStatus.textContent = streamReady
+          ? "视频流已连接"
+          : "服务在线，视频流重连中";
+      }
+    }
+
+    function reconnectStream() {
+      if (document.hidden) return;
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      streamReady = false;
+      stream.src = `/stream.mjpg?view=${streamView}&t=${Date.now()}`;
+      renderConnectionStatus();
+    }
+
+    function scheduleStreamReconnect() {
+      if (document.hidden || streamReconnectTimer !== null) return;
+      const retryDelay = streamReconnectDelay;
+      streamReconnectDelay = Math.min(streamReconnectDelay * 2, 15000);
+      streamReconnectTimer = window.setTimeout(() => {
+        streamReconnectTimer = null;
+        reconnectStream();
+      }, retryDelay);
+    }
+
+    function setView(index) {
+      if (streamView !== index) {
+        streamView = index;
+        streamReconnectDelay = 1000;
+        reconnectStream();
+      }
+      finishEdit();
+      renderList();
+      draw();
+    }
+
+    function hexToBgr(hex) {
+      const value = Number.parseInt(hex.slice(1), 16);
+      return [value & 255, (value >> 8) & 255, (value >> 16) & 255];
+    }
+
+    async function copyOpenCvCode() {
+      const current = annotations.filter((item) => item.view === currentView() && !item.hidden);
+      const lines = current.map((annotation) => {
+        const color = `(${hexToBgr(annotation.color).join(", ")})`;
+        const label = annotation.label ? `  # ${annotation.label}` : "";
+        if (annotation.type === "rect") {
+          return `cv2.rectangle(debug_image, (${annotation.x1}, ${annotation.y1}), (${annotation.x2}, ${annotation.y2}), ${color}, ${annotation.width})${label}`;
+        }
+        if (annotation.type === "crosshair") {
+          return [
+            `cv2.line(debug_image, (${annotation.x1}, 0), (${annotation.x1}, 479), ${color}, ${annotation.width})${label}`,
+            `cv2.line(debug_image, (0, ${annotation.y1}), (639, ${annotation.y1}), ${color}, ${annotation.width})`,
+          ].join("\n");
+        }
+        return `cv2.line(debug_image, (${annotation.x1}, ${annotation.y1}), (${annotation.x2}, ${annotation.y2}), ${color}, ${annotation.width})${label}`;
+      });
+      const code = `# ${viewNames[currentView()]}，坐标系 640x480\n${lines.join("\n")}`;
+      try {
+        await navigator.clipboard.writeText(code);
+        copyButton.textContent = "已复制";
+      } catch {
+        window.prompt("复制以下 OpenCV 代码：", code);
+      }
+      window.setTimeout(() => { copyButton.textContent = "复制 OpenCV 代码"; }, 1200);
+    }
+
+    function exportJson() {
+      const payload = {
+        schemaVersion: 1,
+        resolution: { width: WIDTH, height: HEIGHT },
+        exportedAt: new Date().toISOString(),
+        annotations,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "bike-debug-annotations.json";
+      anchor.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function importJson(file) {
+      const reader = new FileReader();
+      reader.addEventListener("load", () => {
+        try {
+          const payload = JSON.parse(reader.result);
+          if (!Array.isArray(payload.annotations)) throw new Error("缺少 annotations 数组");
+          annotations = payload.annotations;
+          finishEdit();
+          persistAnnotations();
+          renderList();
+          draw();
+        } catch (error) {
+          window.alert(`导入失败：${error.message}`);
+        }
+      });
+      reader.readAsText(file, "utf-8");
+    }
+
+    stream.addEventListener("load", () => {
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      streamReconnectDelay = 1000;
+      streamReady = true;
+      renderConnectionStatus();
+    });
+    stream.addEventListener("error", () => {
+      streamReady = false;
+      renderConnectionStatus();
+      scheduleStreamReconnect();
+    });
+    document.addEventListener("visibilitychange", () => {
+      streamPaused = document.hidden;
+      if (streamPaused) {
+        if (streamReconnectTimer !== null) {
+          window.clearTimeout(streamReconnectTimer);
+          streamReconnectTimer = null;
+        }
+        stream.removeAttribute("src");
+        streamReady = false;
+      } else {
+        streamReconnectDelay = 1000;
+        reconnectStream();
+      }
+      renderConnectionStatus();
+    });
+    window.addEventListener("pagehide", () => {
+      if (streamReconnectTimer !== null) {
+        window.clearTimeout(streamReconnectTimer);
+        streamReconnectTimer = null;
+      }
+      streamPaused = true;
+      streamReady = false;
+      stream.removeAttribute("src");
+    });
+    window.addEventListener("pageshow", () => {
+      if (!document.hidden && !stream.hasAttribute("src")) {
+        streamPaused = false;
+        streamReconnectDelay = 1000;
+        reconnectStream();
+      }
+      renderConnectionStatus();
+    });
+
+    document.querySelectorAll(".tool").forEach((button) => {
+      button.addEventListener("click", () => setTool(button.dataset.tool));
+    });
+    viewSelect.addEventListener("change", () => setView(currentView()));
+    saveButton.addEventListener("click", saveAnnotation);
+    cancelEditButton.addEventListener("click", () => {
+      finishEdit();
+      renderList();
+      draw();
+    });
+
+    document.querySelector("#gridToggle").addEventListener("click", (event) => {
+      showGrid = !showGrid;
+      event.currentTarget.classList.toggle("active", showGrid);
+      draw();
+    });
+    document.querySelector("#cursorToggle").addEventListener("click", (event) => {
+      showCursor = !showCursor;
+      event.currentTarget.classList.toggle("active", showCursor);
+      draw();
+    });
+
+    clearPerspectiveButton.addEventListener("click", () => {
+      perspectivePoints = [];
+      updatePerspectiveControls();
+      draw();
+    });
+    document.querySelector("#undo").addEventListener("click", () => {
+      for (let index = annotations.length - 1; index >= 0; index -= 1) {
+        if (annotations[index].view === currentView()) {
+          annotations.splice(index, 1);
+          break;
+        }
+      }
+      persistAnnotations();
+      renderList();
+      draw();
+    });
+    document.querySelector("#clearView").addEventListener("click", () => {
+      if (!window.confirm("确定清空当前视图的全部标注吗？")) return;
+      annotations = annotations.filter((item) => item.view !== currentView());
+      finishEdit();
+      persistAnnotations();
+      renderList();
+      draw();
+    });
+
+    savePerspectiveButton.addEventListener("click", async () => {
+      if (perspectivePoints.length !== 4) return;
+      updatePerspectiveControls("正在生成透视矩阵……");
+      savePerspectiveButton.disabled = true;
+      try {
+        const result = await fetchJsonWithTimeout(
+          "/set_perspective",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ points: perspectivePoints }),
+          },
+          4000,
+          "透视矩阵保存",
+        );
+        perspectivePoints = result.points;
+        updatePerspectiveControls("透视矩阵已保存并立即生效。", "success");
+        draw();
+      } catch (error) {
+        const message = error.name === "AbortError"
+          ? "请求超时，请检查 SSH 端口转发后重试"
+          : error.message;
+        updatePerspectiveControls(`生成失败：${message}`, "error");
+      } finally {
+        savePerspectiveButton.disabled = perspectivePoints.length !== 4;
+      }
+    });
+
+    const copyButton = document.querySelector("#copyOpenCv");
+    copyButton.addEventListener("click", copyOpenCvCode);
+    document.querySelector("#exportJson").addEventListener("click", exportJson);
+    const importFile = document.querySelector("#importFile");
+    document.querySelector("#importJson").addEventListener("click", () => importFile.click());
+    importFile.addEventListener("change", () => {
+      if (importFile.files[0]) importJson(importFile.files[0]);
+      importFile.value = "";
+    });
+
+    Object.values(fields).forEach((field) => {
+      field.addEventListener("input", draw);
+      field.addEventListener("change", draw);
+    });
+
+    canvas.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+      dragStart = pointFromEvent(event);
+      dragCurrent = dragStart;
+      cursor = dragStart;
+      cursorPosition.textContent = `光标：(${cursor.x}, ${cursor.y})`;
+      void updatePixelColor(dragStart);
+      fields.x1.value = dragStart.x;
+      fields.y1.value = dragStart.y;
+      fields.x2.value = dragStart.x;
+      fields.y2.value = dragStart.y;
+      if (activeTool === "perspective") {
+        if (perspectivePoints.length < 4) {
+          perspectivePoints.push([dragStart.x, dragStart.y]);
+          if (perspectivePoints.length === 4) {
+            perspectivePoints = orderPerspectivePoints(perspectivePoints);
+          }
+        }
+        dragStart = null;
+        dragCurrent = null;
+        updatePerspectiveControls();
+        draw();
+        return;
+      }
+      draw();
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      cursor = pointFromEvent(event);
+      cursorPosition.textContent = `光标：(${cursor.x}, ${cursor.y})`;
+
+      if (dragStart) {
+        dragCurrent = cursor;
+        fields.x2.value = cursor.x;
+        fields.y2.value = cursor.y;
+        const preview = { ...draftAnnotation(), x1: dragStart.x, y1: dragStart.y, x2: cursor.x, y2: cursor.y };
+        dragMeasure.textContent = `测量：${annotationMeasure(preview)}`;
+      }
+      draw();
+    });
+    canvas.addEventListener("pointerup", (event) => {
+      if (!dragStart) return;
+      const end = pointFromEvent(event);
+      fields.x1.value = dragStart.x;
+      fields.y1.value = dragStart.y;
+      fields.x2.value = end.x;
+      fields.y2.value = end.y;
+      dragStart = null;
+      dragCurrent = null;
+      draw();
+    });
+    canvas.addEventListener("pointerleave", () => {
+      if (!dragStart) {
+        cursor = null;
+        cursorPosition.textContent = "光标：(—, —)";
+        draw();
+      }
+    });
+
+    setTool(activeTool);
+    setView(currentView());
+    reconnectStream();
+
+    function appendLogs(items) {
+      if (!items.length) return;
+      const shouldStickToBottom =
+        logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 24;
+      logBox.querySelector(".log-placeholder")?.remove();
+      const fragment = document.createDocumentFragment();
+      items.forEach((item) => {
+        const line = document.createElement("div");
+        line.className = "log-line";
+        line.textContent = `${item.time} ${item.message}`;
+        fragment.append(line);
+      });
+      logBox.append(fragment);
+      while (logBox.childElementCount > 200) {
+        logBox.firstElementChild.remove();
+      }
+      if (shouldStickToBottom) logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    async function pollLogs() {
+      try {
+        const payload = await fetchJsonWithTimeout(
+          `/logs?after=${logCursor}`,
+          { cache: "no-store" },
+          2000,
+          "调试日志",
+        );
+        appendLogs(payload.items || []);
+        logCursor = Number.isFinite(payload.last_id) ? payload.last_id : logCursor;
+        logStatus.textContent = "实时";
+        logPollDelay = 1000;
+      } catch (error) {
+        logStatus.textContent = "连接失败";
+        logPollDelay = Math.min(logPollDelay * 2, 8000);
+      } finally {
+        const nextDelay = document.hidden
+          ? Math.max(logPollDelay, 5000)
+          : logPollDelay;
+        window.setTimeout(pollLogs, nextDelay);
+      }
+    }
+
+    async function pollTelemetry() {
+      const previousPerspectiveApiState = perspectiveApiAvailable;
+      try {
+        const data = await fetchJsonWithTimeout(
+          "/telemetry",
+          { cache: "no-store" },
+          1500,
+          "调试状态",
+        );
+        perspectiveApiAvailable = data.perspective_api === 1;
+        telemetryFailures = 0;
+        telemetryPollDelay = 500;
+        apiConnected = true;
+        xErrorValue.textContent = String(data.x_error1);
+        taskValue.textContent = String(data.task);
+        const taskName = taskNames[data.task] || "未知阶段";
+        taskDetail.textContent = `${taskName} · state=${data.state}`;
+        telemetryStatus.textContent = "实时";
+        const streamFrameAge = Number(data.stream_frame_age_ms);
+        // 帧龄仅代表工控机是否继续产图，不能据此判断浏览器网络连接。
+        streamStale = Number.isFinite(streamFrameAge) && streamFrameAge > 3000;
+      } catch (error) {
+        telemetryFailures += 1;
+        telemetryPollDelay = Math.min(telemetryPollDelay * 2, 8000);
+        if (telemetryFailures >= 3) apiConnected = false;
+        telemetryStatus.textContent = telemetryFailures >= 3 ? "连接失败" : "短暂重试";
+      } finally {
+        renderConnectionStatus();
+        if (perspectiveApiAvailable !== previousPerspectiveApiState) {
+          updatePerspectiveControls();
+        }
+        const nextDelay = document.hidden
+          ? Math.max(telemetryPollDelay, 2000)
+          : telemetryPollDelay;
+        window.setTimeout(pollTelemetry, nextDelay);
+      }
+    }
+
+    void pollLogs();
+    void pollTelemetry();
+  </script>
+</body>
+</html>
