@@ -141,8 +141,8 @@ class Bike_args:
         #self.traffic_time_black_area = 350     #中午的红绿灯黑色阈值
         self.traffic_time_black_area = 350      #下午晚的红绿灯黑色阈值
 
-        #self.stop_yellow_area = 0.09   # 中午的停车线面积阈值
-        self.stop_yellow_area = 1       # 下午晚的停车线面积阈值
+        #self.stop_yellow_area = 0.09   # 中午的停车线面积占比阈值
+        self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
  
         self.traffic_light_confirm_frames = 2
 
@@ -1716,7 +1716,7 @@ class Bike_class:
         try:
             traffic_hsv = self.img[
                 100:300,
-                320:self.img.shape[1]
+                400:self.img.shape[1]
             ]
             traffic_hsv = cv2.cvtColor(traffic_hsv, cv2.COLOR_BGR2HSV)
             black_mask = cv2.inRange(
@@ -1767,7 +1767,7 @@ class Bike_class:
 
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
-        elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10):
+        elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10+1):
             self.ser.write(self.bike_args.traffic_light_start_data)
             self.waiting_for_green = False
             self.task = TASK_OBSTACLE
@@ -2090,7 +2090,7 @@ class Bike_class:
         return False
 
     def img_yellow_line_detect(self):
-        """在车道底部ROI中检测减速带或终点黄色横线。"""
+        """在车道底部ROI中检测减速带黄色横线。"""
         if (
             self.img is None
             or self.state != State.center
@@ -2179,7 +2179,7 @@ class Bike_class:
         return False
 
     def img_stop_line_detect(self):
-        """在车道底部ROI中检测减速带或终点黄色横线。"""
+        """在车道底部ROI中检测终点黄色横线。"""
         if (
             self.img is None
             or self.state != State.center
@@ -2193,19 +2193,14 @@ class Bike_class:
             return False
 
         try:
-            stop_line_detect_leftx = max(0, self.left_point_source[0])
-            stop_line_detect_rightx = min(
-                self.img.shape[1],
-                self.right_point_source[0],
-            )
-            if stop_line_detect_rightx <= stop_line_detect_leftx:
-                return False
+            stop_line_detect_leftx = 100
+            stop_line_detect_rightx = 550
+            
             stop_line_detect_image = self.img[
                 self.bike_args.stop_line1_detect_y:self.img.shape[0],
                 stop_line_detect_leftx:stop_line_detect_rightx,
             ]
-            if stop_line_detect_image.size == 0:
-                return False
+            
             stop_line_hsv_img = cv2.cvtColor(
                 stop_line_detect_image,
                 cv2.COLOR_BGR2HSV,
@@ -2230,6 +2225,9 @@ class Bike_class:
                 minLineLength=self.bike_args.horizontal_stopline_min_length,
                 maxLineGap=self.bike_args.horizontal_stopline_max_gap,
             )
+
+            line_count = len(yellow_lines) if yellow_lines is not None else 0
+            debug_print(f"检测到的黄色线段数量：{line_count}")
 
             yellow_area = cv2.countNonZero(yellow_mask)
             black_area = cv2.countNonZero(black_mask)
