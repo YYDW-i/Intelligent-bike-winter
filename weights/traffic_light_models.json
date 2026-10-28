@@ -1,0 +1,50 @@
+{
+  "architecture": "YOLOv8n",
+  "classes": {
+    "0": "red",
+    "1": "green",
+    "2": "off",
+    "3": "yellow"
+  },
+  "source": {
+    "repository": "https://github.com/Syazvinski/Traffic-Light-Detection-Color-Classification",
+    "file": "models/best_traffic_nano_yolo.pt",
+    "download_url": "https://raw.githubusercontent.com/Syazvinski/Traffic-Light-Detection-Color-Classification/main/models/best_traffic_nano_yolo.pt",
+    "download_date": "2026-10-28",
+    "checkpoint_ultralytics_version": "8.0.176",
+    "upstream_license": "No LICENSE declared in the upstream repository; no new license is assigned to the weights here."
+  },
+  "onnx_export": {
+    "ultralytics": "8.3.228",
+    "torch": "2.13.0+cpu",
+    "onnx": "1.19.1",
+    "opset": 17,
+    "ir_version": 8,
+    "imgsz": 640,
+    "batch": 1,
+    "dynamic": false,
+    "simplify": false,
+    "precision": "FP32",
+    "input_shape": [
+      1,
+      3,
+      640,
+      640
+    ],
+    "output_shape": [
+      1,
+      8,
+      8400
+    ]
+  },
+  "files": {
+    "traffic_light_yolov8n.pt": {
+      "bytes": 6226158,
+      "sha256": "6b7fc4adf8af46500d10666d7c5917b3a98a627353b8aa07bbe4155f04f172bb"
+    },
+    "traffic_light_yolov8n.onnx": {
+      "bytes": 12240746,
+      "sha256": "9858dd50adbc71f6b886ebfa28059191a122ec20eb831f495919607325e0488b"
+    }
+  }
+}

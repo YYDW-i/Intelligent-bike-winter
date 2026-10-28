@@ -1838,6 +1838,148 @@ class Bike_class:
         )
         return True
 
+    def init_traffic_light_yolo(
+        self,
+        model_path,
+        red_class_name="red",
+        green_class_name="green",
+        conf=0.5,
+        imgsz=640,
+        device=None,
+    ):
+        """加载一次本地红绿灯权重，供YOLO灯体检测和停车计时方案使用。"""
+        from pathlib import Path
+
+        weights_path = Path(model_path).expanduser()
+        if not weights_path.is_file():
+            raise FileNotFoundError(f"红绿灯YOLO权重不存在: {weights_path}")
+        if not 0.0 < conf <= 1.0:
+            raise ValueError("conf必须在(0, 1]范围内")
+        if not isinstance(imgsz, int) or imgsz <= 0:
+            raise ValueError("imgsz必须是正整数")
+        if red_class_name == green_class_name:
+            raise ValueError("红灯和绿灯必须使用不同的模型类别")
+
+        # 仅选择YOLO方案时才需要安装ultralytics；逐帧检测复用同一个模型。
+        from ultralytics import YOLO
+
+        model = YOLO(str(weights_path), task="detect")
+        if model.task != "detect":
+            raise ValueError("红绿灯YOLO方案需要目标检测模型")
+        class_ids = {name: int(class_id) for class_id, name in model.names.items()}
+        if red_class_name not in class_ids or green_class_name not in class_ids:
+            raise ValueError(
+                f"模型必须分别包含红灯类别{red_class_name!r}和绿灯类别{green_class_name!r}；"
+                f"实际类别: {model.names}。只有traffic light类别的通用权重不能判断灯色。"
+            )
+
+        traffic_light_class_ids = [class_ids[red_class_name], class_ids[green_class_name]]
+        # 仿照黑色灯体检测，不要求灯体当前必须显示红色或绿色。
+        for class_name in ("off", "yellow"):
+            if class_name in class_ids and class_ids[class_name] not in traffic_light_class_ids:
+                traffic_light_class_ids.append(class_ids[class_name])
+
+        predict_args = {
+            "conf": float(conf),
+            "imgsz": imgsz,
+            "classes": traffic_light_class_ids,
+            "verbose": False,
+            "save": False,
+        }
+        if device is not None:
+            predict_args["device"] = device
+
+        self.traffic_light_yolo_model = model
+        self.traffic_light_yolo_red_class_id = class_ids[red_class_name]
+        self.traffic_light_yolo_green_class_id = class_ids[green_class_name]
+        self.traffic_light_yolo_predict_args = predict_args
+        return model
+
+    def img_traffic_light_detect_yolo(self):
+        """在原计时方案的ROI内用YOLO检测，检出红绿灯目标即返回RED。"""
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            traffic_img = self.img[
+                100:300,
+                400:self.img.shape[1]
+            ]
+            if traffic_img.size == 0:
+                return TRAFFIC_LIGHT_NONE
+
+            model = getattr(self, "traffic_light_yolo_model", None)
+            if model is None:
+                raise RuntimeError("请先调用init_traffic_light_yolo加载红绿灯检测权重")
+
+            results = model.predict(
+                source=traffic_img,
+                **self.traffic_light_yolo_predict_args,
+            )
+            for result in results:
+                if result.boxes is None:
+                    continue
+                boxes = result.boxes
+                for class_id, confidence in zip(
+                    boxes.cls.cpu().tolist(),
+                    boxes.conf.cpu().tolist(),
+                ):
+                    if confidence < self.traffic_light_yolo_predict_args["conf"]:
+                        continue
+                    if int(class_id) not in self.traffic_light_yolo_predict_args["classes"]:
+                        continue
+                    # RED沿用计时方案的停车检测信号，不代表当前实际灯色。
+                    return TRAFFIC_LIGHT_RED
+            return TRAFFIC_LIGHT_NONE
+        except Exception as e:
+            debug_print(f"img_traffic_light_detect_yolo异常: {e}; task={self.task}")
+            return TRAFFIC_LIGHT_NONE
+
+    def traffic_light_detect_task_yolo(self):
+        """因参数范围内摄像头无法看到，因此以时间为准进行该任务"""
+        if self.task != TASK_TRAFFIC_LIGHT:
+            return False
+
+        if not self.waiting_for_green:
+            expected_sign = TRAFFIC_LIGHT_RED
+            traffic_light_sign = self.img_traffic_light_detect_yolo()
+            if traffic_light_sign == expected_sign:
+                if traffic_light_sign == self.last_traffic_light_sign:
+                    self.catch_traffic_light_time += 1
+                else:
+                    self.last_traffic_light_sign = traffic_light_sign
+                    self.catch_traffic_light_time = 1
+            else:
+                self.last_traffic_light_sign = traffic_light_sign
+                self.catch_traffic_light_time = 0
+
+        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+            return False
+        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10+1:
+            self.ser.write(self.bike_args.traffic_light_start_data)
+            self.waiting_for_green = False
+            self.task = TASK_OBSTACLE
+            debug_print("连续检测到绿灯，发送启动指令")
+            return True
+        elif self.waiting_for_green:
+            return False
+
+        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
+        if expected_sign == TRAFFIC_LIGHT_RED:
+            self.ser.write(self.bike_args.traffic_light_stop_data)
+            self.waiting_for_green = True
+
+            self.wait_green_time = time.monotonic()
+
+            debug_print("连续检测到红灯，发送停车指令")
+
+        debug_print_rate_limited(
+            "traffic-light-task",
+            f"当前任务: {self.task}",
+            1.0,
+        )
+        return True
+
     def main_task(self):
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
@@ -1852,8 +1994,9 @@ class Bike_class:
             return False
 
         # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
-        # self.traffic_light_detect_task() #一个靠识别，一个靠时间
-        self.traffic_light_detect_time()
+        # self.traffic_light_detect_task() #一个靠亮度识别，一个靠黑色，一个靠yolo识别
+        # self.traffic_light_detect_time() #黑色+时间
+        self.traffic_light_detect_task_yolo()
 
         # 巡线是各比赛任务的公共底层流程，不随self.task切换而关闭。
         self.img_preprocess()
@@ -3096,8 +3239,16 @@ class Bike_class:
         return False
 
 if __name__ == "__main__":
+    import torch
+
+    if torch.cuda.is_available():
+        traffic_light_yolo_device = 0
+    else:
+        traffic_light_yolo_device = "cpu"
+
     if task_or_debug == 0:
         bike = Bike_class()
+        bike.init_traffic_light_yolo(Path(__file__).resolve().parent / "weights" / "traffic_light_yolov8n.pt",device=traffic_light_yolo_device)
         while True:
             bike.main_task()
     else:
@@ -3106,6 +3257,7 @@ if __name__ == "__main__":
         if not bike.start_debug_stream(8000, host=debug_host):
             raise RuntimeError("远程视觉调试服务启动失败")
         try:
+            bike.init_traffic_light_yolo(Path(__file__).resolve().parent / "weights" / "traffic_light_yolov8n.pt",device=traffic_light_yolo_device)
             while True:
                 bike.main_task()
                 bike.update_debug_stream()

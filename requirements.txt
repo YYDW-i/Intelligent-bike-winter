@@ -2,3 +2,7 @@ numpy
 opencv-python
 scikit-learn
 pyserial
+ultralytics==8.3.228
+onnx>=1.12,<1.20
+onnxruntime>=1.17,<2
+torch

@@ -274,6 +274,12 @@ class Bike_class:
 
     from bike_order.traffic_light.traffic_light_detect_time import traffic_light_detect_time
 
+    from bike_order.traffic_light.init_traffic_light_yolo import init_traffic_light_yolo
+
+    from bike_order.traffic_light.img_traffic_light_detect_yolo import img_traffic_light_detect_yolo
+
+    from bike_order.traffic_light.traffic_light_detect_task_yolo import traffic_light_detect_task_yolo
+
     def main_task(self):
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
