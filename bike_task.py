@@ -117,32 +117,32 @@ class Bike_args:
         #self.yellow_low_stop = np.array([0, 0, 100])  #下午晚的停车线
         #self.yellow_upper_stop = np.array([30, 30, 255])  #下午晚的停车线
 
-        self.yellow_low_stop = np.array([20, 20, 200])   #中午的停车线
+        self.yellow_low_stop = np.array([0, 0, 200])   #中午的停车线
         self.yellow_upper_stop = np.array([50, 100, 255])   #中午的停车线
 
-        self.red_low1 = np.array([0,200,220])
-        self.red_up1  = np.array([10,255,255])
+        self.red_low1 = np.array([0,90,220])
+        self.red_up1  = np.array([30,255,255])
 
         self.red_low2 = np.array([160,200,220])
         self.red_up2  = np.array([180,255,255])
         
-        self.green_low = np.array([50,120,220])
+        self.green_low = np.array([30,20,220])
         self.green_upper = np.array([80,255,255])
  
-        #self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
-        #self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
+        self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
+        self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
 
-        self.black_low = np.array([80,80,35])
-        self.black_upper = np.array([120,200,150])
+        #self.black_low = np.array([80,80,35])
+        #self.black_upper = np.array([120,200,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
-        self.traffic_light_min_area = 100
+        self.traffic_light_min_area = 20
 
-        #self.traffic_time_black_area = 350     #中午的红绿灯黑色阈值
-        self.traffic_time_black_area = 350      #下午晚的红绿灯黑色阈值
+        self.traffic_time_black_area = 330    #中午的红绿灯黑色阈值
+        #self.traffic_time_black_area = 350      #下午晚的红绿灯黑色阈值
 
-        #self.stop_yellow_area = 0.09   # 中午的停车线面积占比阈值
-        self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
+        self.stop_yellow_area = 0.04  # 中午的停车线面积占比阈值
+        #self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
  
         self.traffic_light_confirm_frames = 2
 
@@ -164,17 +164,17 @@ class Bike_args:
         self.horizontal_line_max_gap = 10
 
         # 停止线检测参数
-        self.horizontal_stopline_hough_threshold = 100  #投票阈值
-        self.horizontal_stopline_min_length = 100  #检测到的直线至少多长
-        self.horizontal_stopline_max_gap = 20   #允许线段断开多远
+        self.horizontal_stopline_hough_threshold = 50  #投票阈值
+        self.horizontal_stopline_min_length = 200  #检测到的直线至少多长
+        self.horizontal_stopline_max_gap = 30  #允许线段断开多远
 
         # 减速带提取参数
         self.horizontal_line_min_span = 50
         self.horizontal_line_max_angle_deg = 15
 
         # 停止线提取参数
-        self.horizontal_stopline_min_span = 50   #最小跨度
-        self.horizontal_stopline_max_angle_deg = 10   #最大角度偏差
+        self.horizontal_stopline_min_span = 200   #最小跨度
+        self.horizontal_stopline_max_angle_deg = 5   #最大角度偏差
 
         #检测重复帧数
         self.yellow_line_confirm_frames = 2
@@ -190,7 +190,7 @@ class Bike_args:
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
 
         self.speed_bump_slowdown_data = self.block_avoid_data  #看到减速带减速（规则规定不减速）
-        self.speed_bump_slowdown_seconds = 5.0                #看到减速带后持续时间（默认10s后加速）
+        self.speed_bump_slowdown_seconds = 3.0               #看到减速带后持续时间（默认10s后加速）
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
@@ -213,7 +213,7 @@ class Bike_class:
 
         self.detect_stop_line_flag = 0  #是否检测到停车线（1是0否）
         self.detect_stop_line_current_time = 0  #检测到停车线的时间
-        self.detect_stop_line_time = 0.5  #从检测到停车线到发出停止信号所用的时间
+        self.detect_stop_line_time = 0.0  #从检测到停车线到发出停止信号所用的时间
 
         # 巡线状态与拟合结果
         self.state = State.center
@@ -243,7 +243,7 @@ class Bike_class:
         self.bottom_y = 440
 
         # 比赛任务。巡线始终运行，task只决定当前需要识别的赛道事件。
-        self.task = TASK_STOP_LINE
+        self.task = TASK_TRAFFIC_LIGHT
         self.waiting_for_green = False
 
         # 锥桶避障状态
@@ -1687,6 +1687,14 @@ class Bike_class:
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, kernel)
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
 
+            black_mask = cv2.inRange(
+                traffic_hsv,
+                self.bike_args.black_low,
+                self.bike_args.black_upper,
+            )
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            black_mask = cv2.morphologyEx(black_mask, cv2.MORPH_OPEN, kernel)
+           
             def max_contour_area(mask):
                 contours, _ = cv2.findContours(
                     mask,
@@ -1698,10 +1706,20 @@ class Bike_class:
             red_area = max_contour_area(red_mask)
             green_area = max_contour_area(green_mask)
             min_area = self.bike_args.traffic_light_min_area
-            if red_area < min_area and green_area < min_area:
+
+            black_area = max_contour_area(black_mask)
+
+            if not self.waiting_for_green:
+                debug_print(f"黑色区域面积: {black_area}, 最小面积阈值: {min_area}")
+                if black_area < min_area:
+                    return TRAFFIC_LIGHT_NONE
+                else:
+                    return TRAFFIC_LIGHT_RED
+
+            debug_print(f"红色区域面积: {red_area}, 绿色区域面积: {green_area}, 最小面积阈值: {min_area}")
+            if green_area < min_area:
                 return TRAFFIC_LIGHT_NONE
-            if red_area >= green_area:
-                return TRAFFIC_LIGHT_RED
+            
             return TRAFFIC_LIGHT_GREEN
         except Exception as e:
             debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
@@ -1754,7 +1772,7 @@ class Bike_class:
         expected_sign = (
             TRAFFIC_LIGHT_GREEN if self.waiting_for_green else TRAFFIC_LIGHT_RED
         )
-        traffic_light_sign = self.img_traffic_light_detect()
+        traffic_light_sign = self.img_traffic_light_detect_time()
         if traffic_light_sign == expected_sign:
             if traffic_light_sign == self.last_traffic_light_sign:
                 self.catch_traffic_light_time += 1
@@ -1764,7 +1782,8 @@ class Bike_class:
         else:
             self.last_traffic_light_sign = traffic_light_sign
             self.catch_traffic_light_time = 0
-
+        debug_print(f"交通灯识别结果: {traffic_light_sign}, 期望结果: {expected_sign}")
+        debug_print(f"连续检测到相同结果的帧数: {self.catch_traffic_light_time}")
         if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_RED:
             return False
         elif (self.catch_traffic_light_time >= self.bike_args.traffic_light_confirm_frames and expected_sign == TRAFFIC_LIGHT_GREEN) or (self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time > 10+1):
@@ -1838,148 +1857,6 @@ class Bike_class:
         )
         return True
 
-    def init_traffic_light_yolo(
-        self,
-        model_path,
-        red_class_name="red",
-        green_class_name="green",
-        conf=0.5,
-        imgsz=640,
-        device=None,
-    ):
-        """加载一次本地红绿灯权重，供YOLO灯体检测和停车计时方案使用。"""
-        from pathlib import Path
-
-        weights_path = Path(model_path).expanduser()
-        if not weights_path.is_file():
-            raise FileNotFoundError(f"红绿灯YOLO权重不存在: {weights_path}")
-        if not 0.0 < conf <= 1.0:
-            raise ValueError("conf必须在(0, 1]范围内")
-        if not isinstance(imgsz, int) or imgsz <= 0:
-            raise ValueError("imgsz必须是正整数")
-        if red_class_name == green_class_name:
-            raise ValueError("红灯和绿灯必须使用不同的模型类别")
-
-        # 仅选择YOLO方案时才需要安装ultralytics；逐帧检测复用同一个模型。
-        from ultralytics import YOLO
-
-        model = YOLO(str(weights_path), task="detect")
-        if model.task != "detect":
-            raise ValueError("红绿灯YOLO方案需要目标检测模型")
-        class_ids = {name: int(class_id) for class_id, name in model.names.items()}
-        if red_class_name not in class_ids or green_class_name not in class_ids:
-            raise ValueError(
-                f"模型必须分别包含红灯类别{red_class_name!r}和绿灯类别{green_class_name!r}；"
-                f"实际类别: {model.names}。只有traffic light类别的通用权重不能判断灯色。"
-            )
-
-        traffic_light_class_ids = [class_ids[red_class_name], class_ids[green_class_name]]
-        # 仿照黑色灯体检测，不要求灯体当前必须显示红色或绿色。
-        for class_name in ("off", "yellow"):
-            if class_name in class_ids and class_ids[class_name] not in traffic_light_class_ids:
-                traffic_light_class_ids.append(class_ids[class_name])
-
-        predict_args = {
-            "conf": float(conf),
-            "imgsz": imgsz,
-            "classes": traffic_light_class_ids,
-            "verbose": False,
-            "save": False,
-        }
-        if device is not None:
-            predict_args["device"] = device
-
-        self.traffic_light_yolo_model = model
-        self.traffic_light_yolo_red_class_id = class_ids[red_class_name]
-        self.traffic_light_yolo_green_class_id = class_ids[green_class_name]
-        self.traffic_light_yolo_predict_args = predict_args
-        return model
-
-    def img_traffic_light_detect_yolo(self):
-        """在原计时方案的ROI内用YOLO检测，检出红绿灯目标即返回RED。"""
-        if self.img is None:
-            return TRAFFIC_LIGHT_NONE
-
-        try:
-            traffic_img = self.img[
-                100:300,
-                400:self.img.shape[1]
-            ]
-            if traffic_img.size == 0:
-                return TRAFFIC_LIGHT_NONE
-
-            model = getattr(self, "traffic_light_yolo_model", None)
-            if model is None:
-                raise RuntimeError("请先调用init_traffic_light_yolo加载红绿灯检测权重")
-
-            results = model.predict(
-                source=traffic_img,
-                **self.traffic_light_yolo_predict_args,
-            )
-            for result in results:
-                if result.boxes is None:
-                    continue
-                boxes = result.boxes
-                for class_id, confidence in zip(
-                    boxes.cls.cpu().tolist(),
-                    boxes.conf.cpu().tolist(),
-                ):
-                    if confidence < self.traffic_light_yolo_predict_args["conf"]:
-                        continue
-                    if int(class_id) not in self.traffic_light_yolo_predict_args["classes"]:
-                        continue
-                    # RED沿用计时方案的停车检测信号，不代表当前实际灯色。
-                    return TRAFFIC_LIGHT_RED
-            return TRAFFIC_LIGHT_NONE
-        except Exception as e:
-            debug_print(f"img_traffic_light_detect_yolo异常: {e}; task={self.task}")
-            return TRAFFIC_LIGHT_NONE
-
-    def traffic_light_detect_task_yolo(self):
-        """因参数范围内摄像头无法看到，因此以时间为准进行该任务"""
-        if self.task != TASK_TRAFFIC_LIGHT:
-            return False
-
-        if not self.waiting_for_green:
-            expected_sign = TRAFFIC_LIGHT_RED
-            traffic_light_sign = self.img_traffic_light_detect_yolo()
-            if traffic_light_sign == expected_sign:
-                if traffic_light_sign == self.last_traffic_light_sign:
-                    self.catch_traffic_light_time += 1
-                else:
-                    self.last_traffic_light_sign = traffic_light_sign
-                    self.catch_traffic_light_time = 1
-            else:
-                self.last_traffic_light_sign = traffic_light_sign
-                self.catch_traffic_light_time = 0
-
-        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
-            return False
-        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10+1:
-            self.ser.write(self.bike_args.traffic_light_start_data)
-            self.waiting_for_green = False
-            self.task = TASK_OBSTACLE
-            debug_print("连续检测到绿灯，发送启动指令")
-            return True
-        elif self.waiting_for_green:
-            return False
-
-        self.last_traffic_light_sign = TRAFFIC_LIGHT_NONE
-        if expected_sign == TRAFFIC_LIGHT_RED:
-            self.ser.write(self.bike_args.traffic_light_stop_data)
-            self.waiting_for_green = True
-
-            self.wait_green_time = time.monotonic()
-
-            debug_print("连续检测到红灯，发送停车指令")
-
-        debug_print_rate_limited(
-            "traffic-light-task",
-            f"当前任务: {self.task}",
-            1.0,
-        )
-        return True
-
     def main_task(self):
         """处理一帧图像，并在所有行驶任务中持续执行巡线控制。"""
         ret, self.img = cap.read()
@@ -1994,9 +1871,8 @@ class Bike_class:
             return False
 
         # 在亮度处理前识别信号灯，保留原始颜色；红灯确认后本帧不会再发送转向包。
-        # self.traffic_light_detect_task() #一个靠亮度识别，一个靠黑色，一个靠yolo识别
-        # self.traffic_light_detect_time() #黑色+时间
-        self.traffic_light_detect_task_yolo()
+        #self.traffic_light_detect_task() #一个靠亮度识别，一个靠黑色
+        self.traffic_light_detect_time() #黑色+时间
 
         # 巡线是各比赛任务的公共底层流程，不随self.task切换而关闭。
         self.img_preprocess()
@@ -2382,23 +2258,17 @@ class Bike_class:
 
             debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
 
-            #yellow_found = yellow_ratio >= self.stop_yellow_area
-
-            yellow_found = self._has_horizontal_line(
-                yellow_lines,
-                self.bike_args.horizontal_stopline_min_span,
-                self.bike_args.horizontal_stopline_max_angle_deg,
-            )
-
+            yellow_found = (yellow_ratio >= self.bike_args.stop_yellow_area)
             
+            yellow_found = yellow_found and self._has_horizontal_line(yellow_lines,self.bike_args.horizontal_stopline_min_span,self.bike_args.horizontal_stopline_max_angle_deg,)
+
             # 保存本帧检测合格的黄色水平直线
             valid_lines = []
 
             if yellow_lines is not None:
-                for line in yellow_lines:
-                    x1, y1, x2, y2 = map(int, line[0])
-
-                    # 计算水平跨度
+                segments = np.asarray(yellow_lines, dtype=float).reshape(-1, 4)
+                for x1, y1, x2, y2 in segments:
+                    x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
                     span = abs(x2 - x1)
 
                     # 计算直线与水平方向的夹角
@@ -2426,10 +2296,8 @@ class Bike_class:
             # 没检测到时保留上次结果，避免粉色线闪一下就消失
             if valid_lines:
                 self.stop_line_debug_segments = valid_lines
-
-
-
-            black_found = black_ratio >= self.stop_yellow_area
+            
+            black_found = black_ratio >= self.bike_args.stop_yellow_area
 
             if black_found:
                 debug_print("检测到黑色，可能是停车线")
@@ -3239,16 +3107,9 @@ class Bike_class:
         return False
 
 if __name__ == "__main__":
-    import torch
-
-    if torch.cuda.is_available():
-        traffic_light_yolo_device = 0
-    else:
-        traffic_light_yolo_device = "cpu"
 
     if task_or_debug == 0:
         bike = Bike_class()
-        bike.init_traffic_light_yolo(Path(__file__).resolve().parent / "weights" / "traffic_light_yolov8n.pt",device=traffic_light_yolo_device)
         while True:
             bike.main_task()
     else:
@@ -3257,7 +3118,6 @@ if __name__ == "__main__":
         if not bike.start_debug_stream(8000, host=debug_host):
             raise RuntimeError("远程视觉调试服务启动失败")
         try:
-            bike.init_traffic_light_yolo(Path(__file__).resolve().parent / "weights" / "traffic_light_yolov8n.pt",device=traffic_light_yolo_device)
             while True:
                 bike.main_task()
                 bike.update_debug_stream()
