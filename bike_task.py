@@ -190,7 +190,7 @@ class Bike_args:
         self.traffic_light_stop_data = self.stop_line          #红绿灯看到红灯后停车
 
         self.speed_bump_slowdown_data = self.block_avoid_data  #看到减速带减速（规则规定不减速）
-        self.speed_bump_slowdown_seconds = 3.0               #看到减速带后持续时间（默认10s后加速）
+        self.speed_bump_slowdown_seconds = 2.0               #看到减速带后持续时间（默认10s后加速）
 
         self.change_road_difx = 20  # 仅供旧变道代码使用
 
@@ -1658,7 +1658,7 @@ class Bike_class:
 
     # ===== 当前正式比赛任务 =====
     def img_traffic_light_detect(self):
-        """在原图全幅按HSV轮廓面积返回最明显的红灯或绿灯。"""
+        """红灯不便于直接检测，只检测绿灯"""
         if self.img is None:
             return TRAFFIC_LIGHT_NONE
 
@@ -1680,21 +1680,12 @@ class Bike_class:
                 self.bike_args.green_low,
                 self.bike_args.green_upper,
             )
-
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
             red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, kernel)
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
-
-            black_mask = cv2.inRange(
-                traffic_hsv,
-                self.bike_args.black_low,
-                self.bike_args.black_upper,
-            )
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            black_mask = cv2.morphologyEx(black_mask, cv2.MORPH_OPEN, kernel)
-           
             def max_contour_area(mask):
                 contours, _ = cv2.findContours(
                     mask,
@@ -1702,25 +1693,15 @@ class Bike_class:
                     cv2.CHAIN_APPROX_SIMPLE,
                 )
                 return max((cv2.contourArea(contour) for contour in contours), default=0.0)
-
             red_area = max_contour_area(red_mask)
             green_area = max_contour_area(green_mask)
             min_area = self.bike_args.traffic_light_min_area
 
-            black_area = max_contour_area(black_mask)
-
-            if not self.waiting_for_green:
-                debug_print(f"黑色区域面积: {black_area}, 最小面积阈值: {min_area}")
-                if black_area < min_area:
-                    return TRAFFIC_LIGHT_NONE
-                else:
-                    return TRAFFIC_LIGHT_RED
-
-            debug_print(f"红色区域面积: {red_area}, 绿色区域面积: {green_area}, 最小面积阈值: {min_area}")
+            debug_print(f"绿色区域面积: {green_area}, 最小面积阈值: {min_area}")
             if green_area < min_area:
                 return TRAFFIC_LIGHT_NONE
-            
-            return TRAFFIC_LIGHT_GREEN
+            else:
+                return TRAFFIC_LIGHT_GREEN
         except Exception as e:
             debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
             return TRAFFIC_LIGHT_NONE
@@ -1772,7 +1753,11 @@ class Bike_class:
         expected_sign = (
             TRAFFIC_LIGHT_GREEN if self.waiting_for_green else TRAFFIC_LIGHT_RED
         )
-        traffic_light_sign = self.img_traffic_light_detect_time()
+        traffic_light_sign = (
+            self.img_traffic_light_detect()
+            if self.waiting_for_green
+            else self.img_traffic_light_detect_time()
+        )
         if traffic_light_sign == expected_sign:
             if traffic_light_sign == self.last_traffic_light_sign:
                 self.catch_traffic_light_time += 1
@@ -2315,6 +2300,91 @@ class Bike_class:
             )
         return False
 
+    def img_stop_line_detect_plus(self):
+        """检测车道底部黑黄交替停止线。"""
+
+        if (
+            self.img is None
+            or self.state != State.center
+            or self.error_flag == 1
+            or not self.left_fit_valid
+            or not self.right_fit_valid
+            or not self.lane_pair_valid
+            or self.left_point_source is None
+            or self.right_point_source is None
+        ):
+            return False
+
+        try:
+            # 1. ROI范围保持原有设置
+            leftx = 100
+            rightx = min(550, self.img.shape[1])
+
+            start_y = int(
+                self.bike_args.stop_line1_detect_y
+            )
+
+            if (
+                start_y < 0
+                or start_y >= self.img.shape[0]
+                or rightx <= leftx
+            ):
+                return False
+
+            roi = self.img[
+                start_y:self.img.shape[0],
+                leftx:rightx
+            ]
+
+            if roi.size == 0:
+                return False
+
+            # 2. 检测黑黄交替停止线
+            line = self._find_black_yellow_stop_line(roi)
+
+            if line is None:
+                return False
+
+            # 3. ROI坐标转换为原图坐标
+            x1, y1, x2, y2 = line
+
+            x1 += leftx
+            x2 += leftx
+
+            y1 += start_y
+            y2 += start_y
+
+            # 4. 保存用于网页粉色直线显示
+            self.stop_line_debug_segments = [
+                (
+                    int(x1),
+                    int(y1),
+                    int(x2),
+                    int(y2)
+                )
+            ]
+
+            debug_print_rate_limited(
+                "stopline_pattern",
+                f"检测到黑黄交替停止线，"
+                f"坐标: ({x1},{y1}) -> ({x2},{y2})",
+                interval=0.5
+            )
+
+            return True
+
+        except Exception as e:
+            debug_print(
+                f"img_stop_line_detect异常: {e}; "
+                f"state={self.state}, "
+                f"task={self.task}, "
+                f"error_flag={self.error_flag}, "
+                f"leftx_mean={self.leftx_mean}, "
+                f"rightx_mean={self.rightx_mean}"
+            )
+
+            return False
+    
     def build_debug_views(self):
         """生成三个独立调试视图，不污染正式视觉数据。"""
         image_width, image_height = self.img_size
@@ -3105,6 +3175,220 @@ class Bike_class:
             debug_print(f"当前任务: {self.task}")
             return True
         return False
+
+    def _find_black_yellow_stop_line(self, roi):
+        #检测横向黑黄（明暗）交替停止线。参数：roi: 从self.img截取的BGR图像.返回：(x1, y1, x2, y2)：ROI局部坐标 None：未检测到
+
+        if roi is None or roi.size == 0:
+            return None
+
+        # 1. 提取HSV亮度通道
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        v = hsv[:, :, 2]
+
+        # 沿水平方向轻微平滑，减少像素噪声
+        v = cv2.GaussianBlur(
+            v, (5, 1), 0
+        ).astype(np.float32)
+
+        h, w = v.shape
+
+        min_span = int(
+            self.bike_args.horizontal_stopline_min_span
+        )
+
+        if h < 25 or w < min_span:
+            return None
+
+        # 2. 参数设置（根据实际视频可调整）
+        bright_margin = 28
+        min_bright_width = 4
+        min_bright_count = 5
+
+        min_gap = 3
+        max_gap = 55
+
+        min_gap_contrast = 25
+        min_vertical_contrast = 12
+
+        candidates = []
+
+        # 3. 沿水平方向逐行寻找亮暗交替结构
+        for y in range(12, h - 12, 2):
+
+            row = v[y]
+
+            # 相对亮度阈值，适应不同光照
+            threshold = min(
+                245.0,
+                float(np.median(row)) + bright_margin
+            )
+
+            bright = (
+                row >= threshold
+            ).astype(np.uint8)
+
+            # 连接极小的亮色断裂
+            kernel = np.ones((1, 3), np.uint8)
+
+            bright = cv2.morphologyEx(
+                bright[None, :],
+                cv2.MORPH_CLOSE,
+                kernel
+            )[0]
+
+            # 4. 找出连续亮色区间
+            change = np.diff(
+                np.r_[0, bright.astype(np.int8), 0]
+            )
+
+            starts = np.flatnonzero(change == 1)
+            ends = np.flatnonzero(change == -1)
+
+            blocks = [
+                (int(s), int(e))
+                for s, e in zip(starts, ends)
+                if e - s >= min_bright_width
+            ]
+
+            if len(blocks) < min_bright_count:
+                continue
+
+            # 5. 检查相邻亮块之间是否存在暗色间隙
+            groups = []
+            group = [blocks[0]]
+
+            for block in blocks[1:]:
+
+                prev = group[-1]
+
+                g0 = prev[1]
+                g1 = block[0]
+
+                gap_len = g1 - g0
+
+                is_dark_gap = False
+
+                if min_gap <= gap_len <= max_gap:
+
+                    # 间隙平均亮度
+                    gap_v = float(
+                        row[g0:g1].mean()
+                    )
+
+                    # 两侧亮块平均亮度的较小值
+                    light_v = min(
+                        float(row[prev[0]:prev[1]].mean()),
+                        float(row[block[0]:block[1]].mean())
+                    )
+
+                    is_dark_gap = (
+                        light_v - gap_v >= min_gap_contrast
+                    )
+
+                if is_dark_gap:
+                    group.append(block)
+
+                else:
+                    groups.append(group)
+                    group = [block]
+
+            groups.append(group)
+
+            # 6. 验证整体横向结构
+            for group in groups:
+
+                if len(group) < min_bright_count:
+                    continue
+
+                x1 = group[0][0]
+                x2 = group[-1][1]
+
+                span = x2 - x1
+
+                if span < min_span:
+                    continue
+
+                # 亮色占比不能过高或过低
+                bright_ratio = float(
+                    bright[x1:x2].mean()
+                )
+
+                if not (0.22 <= bright_ratio <= 0.78):
+                    continue
+
+                # 检查明暗交替间距是否相对规律
+                periods = np.diff([
+                    s for s, _ in group
+                ]).astype(float)
+
+                if periods.mean() <= 0:
+                    continue
+
+                if (
+                    periods.std() / periods.mean()
+                    > 0.60
+                ):
+                    continue
+
+                # 7. 检查横向条纹与上下路面的亮度差
+                background = 0.5 * (
+                    float(v[y - 12, x1:x2].mean())
+                    + float(v[y + 12, x1:x2].mean())
+                )
+
+                vertical_contrast = (
+                    float(row[x1:x2].mean())
+                    - background
+                )
+
+                if vertical_contrast < min_vertical_contrast:
+                    continue
+
+                # 评分：优先选择跨度大、条纹数量多的候选
+                score = (
+                    span
+                    + 10 * len(group)
+                    + 2 * vertical_contrast
+                )
+
+                candidates.append(
+                    (score, x1, y, x2)
+                )
+
+        # 8. 多行验证，避免单行噪声误判
+        candidates.sort(reverse=True)
+
+        for score, x1, y, x2 in candidates:
+
+            support = 0
+
+            for _, a, yy, b in candidates:
+
+                if abs(yy - y) > 4:
+                    continue
+
+                overlap = max(
+                    0,
+                    min(x2, b) - max(x1, a)
+                )
+
+                if overlap >= 0.55 * min(
+                    x2 - x1,
+                    b - a
+                ):
+                    support += 1
+
+            # 至少3个邻近采样行检测到同一条横线
+            if support >= 3:
+                return (
+                    int(x1),
+                    int(y),
+                    int(x2),
+                    int(y)
+                )
+
+        return None
 
 if __name__ == "__main__":
 
