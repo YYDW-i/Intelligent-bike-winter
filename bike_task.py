@@ -129,17 +129,17 @@ class Bike_args:
         self.green_low = np.array([30,20,220])
         self.green_upper = np.array([80,255,255])
  
-        self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
-        self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
+        #self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
+        #self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
 
-        #self.black_low = np.array([80,80,35])
-        #self.black_upper = np.array([120,200,150])
+        self.black_low = np.array([80,100,35])
+        self.black_upper = np.array([120,180,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 20
 
-        self.traffic_time_black_area = 330    #中午的红绿灯黑色阈值
-        #self.traffic_time_black_area = 350      #下午晚的红绿灯黑色阈值
+        #self.traffic_time_black_area = 330  #中午的红绿灯黑色阈值
+        self.traffic_time_black_area = 200 #350      #下午晚的红绿灯黑色阈值
 
         self.stop_yellow_area = 0.04  # 中午的停车线面积占比阈值
         #self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
@@ -151,7 +151,7 @@ class Bike_args:
         self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
         # 锥桶检测参数
-        self.block_detect_y = 160
+        self.block_detect_y = 140
         self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
@@ -261,6 +261,7 @@ class Bike_class:
         self.catch_traffic_light_time = 0
 
         self.wait_green_time = -1
+        self.traffic_black_area_list = []
 
         self.speed_bump_line_times = 0
         self.stop_line_times = 0
@@ -319,6 +320,8 @@ class Bike_class:
 
         # 保存最近一次检测合格的停车线，用于持续显示
         self.stop_line_debug_segments = []
+        # 仅供摄像头调试视图使用：原始帧、灯框和红黄绿中心坐标。
+        self.traffic_light_debug_detection = None
 
         # 以下变量和模板只供旧赛制函数使用，main_task不会读取
         self.wait_back_center_flag = 0
@@ -1737,13 +1740,208 @@ class Bike_class:
             black_area = max_contour_area(black_mask)
             min_area = self.bike_args.traffic_time_black_area
             debug_print(f"黑色区域面积: {black_area}, 最小面积阈值: {min_area}")
-            if black_area < min_area:
-                return TRAFFIC_LIGHT_NONE
-            else:
-                return TRAFFIC_LIGHT_RED
+            if len(self.traffic_black_area_list) < self.bike_args.traffic_light_confirm_frames:
+                self.traffic_black_area_list.append(black_area)
+                if len(self.traffic_black_area_list) == self.bike_args.traffic_light_confirm_frames:
+                    mean_black = np.mean(self.traffic_black_area_list)
+                    self.traffic_black_area_list.pop(0)
+                    if mean_black < min_area:
+                        return TRAFFIC_LIGHT_NONE
+                    else:
+                        return TRAFFIC_LIGHT_RED
+            return TRAFFIC_LIGHT_NONE   
+
         except Exception as e:
             debug_print(f"img_traffic_light_detect异常: {e}; task={self.task}")
             return TRAFFIC_LIGHT_NONE
+
+    
+    def img_traffic_light_detect_timeplus(self):
+        """通过黑色矩形外框、三色灯及其位置关系检测红绿灯"""
+        self.traffic_light_debug_detection = None
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            traffic_roi = self.img[
+                0:300, 
+                400:self.img.shape[1]
+            ]
+
+            if traffic_roi.size == 0:
+                return TRAFFIC_LIGHT_NONE
+
+            traffic_hsv = cv2.cvtColor(traffic_roi, cv2.COLOR_BGR2HSV)
+
+            #提取黑色区域
+            black_mask = cv2.inRange(
+                traffic_hsv,
+                self.bike_args.black_low,
+                self.bike_args.black_upper,
+            )
+
+            kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (5, 5)
+            )
+            black_mask = cv2.morphologyEx(
+                black_mask, cv2.MORPH_OPEN, kernel
+            )
+            black_mask = cv2.morphologyEx(
+                black_mask, cv2.MORPH_CLOSE, kernel
+            )
+
+            # 提取红、黄、绿三种颜色      
+            red_mask = cv2.bitwise_or(
+                cv2.inRange(traffic_hsv, (0, 90, 80), (10, 255, 255)),
+                cv2.inRange(traffic_hsv, (170, 90, 80), (179, 255, 255))
+            )
+
+            yellow_mask = cv2.inRange(
+                traffic_hsv, (18, 85, 80), (36, 255, 255)
+            )
+            green_mask = cv2.inRange(
+                traffic_hsv, (40, 70, 70), (90, 255, 255)
+            )
+
+            color_kernel = np.ones((3, 3), dtype=np.uint8)
+            color_masks = {
+                "red": red_mask,
+                "yellow": yellow_mask,
+                "green": green_mask
+            }
+
+            for name in color_masks:
+                color_masks[name] = cv2.morphologyEx(
+                    color_masks[name],
+                    cv2.MORPH_OPEN,
+                    color_kernel
+                )
+
+            #在指定矩形范围内寻找颜色区域的中心
+            def get_color_center(mask, x, y, w, h):
+                region = mask[y:y+h, x:x+w]
+
+                contours, _ = cv2.findContours(
+                    region,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE
+                )
+
+                # 排除零散的颜色噪声
+                min_color_area = max(5.0, 0.004 * w * h)
+                valid_contours = [
+                    c for c in contours
+                    if cv2.contourArea(c) >= min_color_area
+                ]
+
+                if not valid_contours:
+                    return None
+
+                largest = max(valid_contours, key=cv2.contourArea)
+                moments = cv2.moments(largest)
+
+                if moments["m00"] == 0:
+                    return None
+
+                cx = x + moments["m10"] / moments["m00"]
+                cy = y + moments["m01"] / moments["m00"]
+
+                return cx, cy
+
+            #寻找符合条件的黑色矩形框
+            contours, _ = cv2.findContours(
+                black_mask,
+                cv2.RETR_EXTERNAL,
+                cv2.CHAIN_APPROX_SIMPLE
+            )
+
+            min_black_area = self.bike_args.traffic_time_black_area
+            detected = False
+
+            for contour in contours:
+                area = cv2.contourArea(contour)
+
+                if area < min_black_area:
+                    continue
+
+                x, y, w, h = cv2.boundingRect(contour)
+
+                if w < 50 or h < 100:
+                    continue
+
+                # 筛选具有一定长宽比的矩形外框
+                ratio = max(w, h) / min(w, h)
+                if not (1.5 <= ratio <= 5.5):
+                    continue
+
+                # 检查黑色轮廓与外接矩形的吻合程度
+                rectangularity = area / (w * h)
+                if rectangularity < 0.5:
+                    continue
+
+                # 检查三种颜色是否位于同一个矩形框中
+                centers = {
+                    name: get_color_center(mask, x, y, w, h)
+                    for name, mask in color_masks.items()
+                }
+
+                if any(center is None for center in centers.values()):
+                    continue
+
+                rx, ry = centers["red"]
+                yx, yy = centers["yellow"]
+                gx, gy = centers["green"]
+
+                # 验证红、黄、绿的排列关系                   
+                order_valid = (
+                    gy < yy < ry
+                )
+
+                if order_valid:
+                    detected = True
+                    # 只记录显示数据；ROI坐标还原为原图坐标，不在检测图像上绘制。
+                    self.traffic_light_debug_detection = (
+                        self.img,
+                        (x + 400, y + 100, w, h),
+                        (
+                            (rx + 400, ry + 100),
+                            (yx + 400, yy + 100),
+                            (gx + 400, gy + 100),
+                        ),
+                    )
+                    break
+
+            # 保留多帧确认机制
+            confirm_frames = max(
+                1, int(self.bike_args.traffic_light_confirm_frames)
+            )
+
+            # 现在保存的是每帧是否检测成功：1或0
+            history = self.traffic_black_area_list
+            history.append(1 if detected else 0)
+
+            if len(history) > confirm_frames:
+                history.pop(0)
+
+            if len(history) < confirm_frames:
+                return TRAFFIC_LIGHT_NONE
+
+            success_ratio = sum(history) / len(history)
+
+            debug_print(
+                f"红绿灯检测: {detected}, "
+                f"连续帧成功比例: {success_ratio:.2f}"
+            )
+
+            if success_ratio >= 1.0:
+                return TRAFFIC_LIGHT_RED
+
+            return TRAFFIC_LIGHT_NONE
+
+        except Exception as e:
+            debug_print(f"红绿灯检测异常: {e}")
+            return TRAFFIC_LIGHT_NONE
+
 
     def traffic_light_detect_task(self):
         """确认红灯后停车，再确认绿灯并通知控制端启动。"""
@@ -1804,18 +2002,20 @@ class Bike_class:
 
         if not self.waiting_for_green:
             expected_sign = TRAFFIC_LIGHT_RED
+            self.last_traffic_light_sign = TRAFFIC_LIGHT_RED
             traffic_light_sign = self.img_traffic_light_detect_time()
             if traffic_light_sign == expected_sign:
                 if traffic_light_sign == self.last_traffic_light_sign:
                     self.catch_traffic_light_time += 1
+
                 else:
                     self.last_traffic_light_sign = traffic_light_sign
-                    self.catch_traffic_light_time = 1
+                    self.catch_traffic_light_time = 0
             else:
                 self.last_traffic_light_sign = traffic_light_sign
                 self.catch_traffic_light_time = 0
 
-        if self.catch_traffic_light_time < self.bike_args.traffic_light_confirm_frames:
+        if self.catch_traffic_light_time < 1:
             return False
         elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10+1:
             self.ser.write(self.bike_args.traffic_light_start_data)
@@ -2215,11 +2415,11 @@ class Bike_class:
                 self.bike_args.yellow_upper_stop,
             )
 
-            black_mask = cv2.inRange(
-                stop_line_hsv_img,
-                self.bike_args.black_low,
-                self.bike_args.black_upper,
-            )
+            #black_mask = cv2.inRange(
+            #    stop_line_hsv_img,
+            #    self.bike_args.black_low,
+            #    self.bike_args.black_upper,
+            #)
 
             yellow_lines = cv2.HoughLinesP(
                 yellow_mask,
@@ -2234,14 +2434,14 @@ class Bike_class:
             debug_print(f"检测到的黄色线段数量：{line_count}")
 
             yellow_area = cv2.countNonZero(yellow_mask)
-            black_area = cv2.countNonZero(black_mask)
+            #black_area = cv2.countNonZero(black_mask)
 
             roi_area = yellow_mask.shape[0] * yellow_mask.shape[1]
 
             yellow_ratio = yellow_area / roi_area
-            black_ratio = black_area / roi_area
+            #black_ratio = black_area / roi_area
 
-            debug_print(f"黄色像素占比: {yellow_ratio}, 黑色像素占比: {black_ratio}")
+            debug_print(f"黄色像素占比: {yellow_ratio}")
 
             yellow_found = (yellow_ratio >= self.bike_args.stop_yellow_area)
             
@@ -2282,15 +2482,15 @@ class Bike_class:
             if valid_lines:
                 self.stop_line_debug_segments = valid_lines
             
-            black_found = black_ratio >= self.bike_args.stop_yellow_area
+            #black_found = black_ratio >= self.bike_args.stop_yellow_area
 
-            if black_found:
-                debug_print("检测到黑色，可能是停车线")
+            #if black_found:
+            #    debug_print("检测到黑色，可能是停车线")
             
             if yellow_found:
                 debug_print("检测到黄色，可能是停车线")
                 
-            return yellow_found or black_found
+            return yellow_found
         
         except Exception as e:
             debug_print(
@@ -2400,6 +2600,35 @@ class Bike_class:
         img_debug = prepare_frame(self.img)
         warp_debug = prepare_frame(self.warp_img)
         edges_debug = prepare_frame(self.edges)
+
+        # 标注当前检测帧；停车等待期间保留结果，避免低帧率调试流漏掉确认帧。
+        traffic_detection = getattr(self, "traffic_light_debug_detection", None)
+        if (
+            self.img is not None
+            and traffic_detection is not None
+            and (
+                traffic_detection[0] is self.img
+                or (self.task == TASK_TRAFFIC_LIGHT and self.waiting_for_green)
+            )
+        ):
+            detection_frame, (x, y, w, h), centers = traffic_detection
+            scale_x = image_width / detection_frame.shape[1]
+            scale_y = image_height / detection_frame.shape[0]
+
+            def traffic_debug_point(px, py):
+                return int(round(px * scale_x)), int(round(py * scale_y))
+
+            cv2.rectangle(
+                img_debug,
+                traffic_debug_point(x, y),
+                traffic_debug_point(x + w - 1, y + h - 1),
+                (0, 0, 0),
+                2,
+            )
+            for center, color in zip(
+                centers, ((0, 0, 255), (0, 255, 255), (0, 255, 0))
+            ):
+                cv2.circle(img_debug, traffic_debug_point(*center), 5, color, -1)
 
         
         # ======== 绘制停车线检测结果（粉色） ========
