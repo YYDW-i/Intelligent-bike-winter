@@ -1855,8 +1855,10 @@ class Bike_class:
                 cv2.CHAIN_APPROX_SIMPLE
             )
 
-            min_black_area = self.bike_args.traffic_time_black_area
+            min_black_area = 5000
             detected = False
+
+            debug_print(f"黑色轮廓数量: {len(contours)}")
 
             for contour in contours:
                 area = cv2.contourArea(contour)
