@@ -2632,7 +2632,7 @@ class Bike_class:
                 img_debug,
                 traffic_debug_point(x, y),
                 traffic_debug_point(x + w - 1, y + h - 1),
-                (0, 0, 0),
+                (255, 0, 0),
                 2,
             )
             for center, color in zip(
