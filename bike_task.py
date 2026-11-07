@@ -1174,7 +1174,7 @@ class Bike_class:
             self.skip_frame_times += 1
             self.dynamic_shift_x = self.interpolate_inv(
                 0,
-                self.shift_to_center_x - 10,
+                self.shift_to_center_x,
                 self.initial_skip_frame_times_deviate,
                 self.skip_frame_times,
             )
@@ -1211,9 +1211,11 @@ class Bike_class:
             self.y = max(160, self.y - 4)
 
             if self.state == State.right_to_center:
-                transition_distance = int(self.shift_to_center_x / 1.5)
+                #transition_distance = int(self.shift_to_center_x / 1.5)
+                transition_distance = int(self.shift_to_center_x)
             else:
-                transition_distance = int(self.shift_to_center_x / 1.2)
+                #transition_distance = int(self.shift_to_center_x / 1.2)
+                transition_distance = int(self.shift_to_center_x)
             self.dynamic_shift_x = self.interpolate_value(
                 0,
                 transition_distance,
