@@ -129,22 +129,23 @@ class Bike_args:
         self.green_low = np.array([30,20,220])
         self.green_upper = np.array([80,255,255])
  
-        #self.black_low = np.array([100,110,50])      #中午的黑色（红绿灯）
-        #self.black_upper = np.array([110,200,150])   #中午的黑色（红绿灯）
+        self.black_low = np.array([100,100,50])      #中午的黑色（红绿灯）
+        self.black_upper = np.array([120,150,100])   #中午的黑色（红绿灯）
 
-        self.black_low = np.array([80,100,35])
-        self.black_upper = np.array([120,180,150])
+        #self.black_low = np.array([80,100,35])
+        #self.black_upper = np.array([120,180,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
         self.traffic_light_min_area = 20
 
         #self.traffic_time_black_area = 330  #中午的红绿灯黑色阈值
-        self.traffic_time_black_area = 200 #350      #下午晚的红绿灯黑色阈值
+        #self.traffic_time_black_area = 200 #350      #下午晚的红绿灯黑色阈值
+        self.traffic_time_black_area = 200  #上午的红绿灯黑色阈值
 
         self.stop_yellow_area = 0.04  # 中午的停车线面积占比阈值
         #self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
  
-        self.traffic_light_confirm_frames = 2
+        self.traffic_light_confirm_frames = 1
 
         # 巡线参数
         self.find_current_x_delta_x = 200  # 动态中心左右两侧的粗搜索半宽
@@ -214,7 +215,8 @@ class Bike_class:
         self.detect_stop_line_flag = 0  #是否检测到停车线（1是0否）
         self.detect_stop_line_current_time = 0  #检测到停车线的时间
         self.detect_stop_line_time = 0.0  #从检测到停车线到发出停止信号所用的时间
-
+        self.block_time = -1
+     
         # 巡线状态与拟合结果
         self.state = State.center
         self.dynamic_center_x = 320
@@ -1764,8 +1766,8 @@ class Bike_class:
 
         try:
             traffic_roi = self.img[
-                0:300, 
-                400:self.img.shape[1]
+                0:400, 
+                0:self.img.shape[1]
             ]
 
             if traffic_roi.size == 0:
@@ -1776,8 +1778,8 @@ class Bike_class:
             #提取黑色区域
             black_mask = cv2.inRange(
                 traffic_hsv,
-                self.bike_args.black_low,
-                self.bike_args.black_upper,
+                (100, 100, 50),
+                (120, 150, 100)
             )
 
             kernel = cv2.getStructuringElement(
@@ -1797,10 +1799,10 @@ class Bike_class:
             )
 
             yellow_mask = cv2.inRange(
-                traffic_hsv, (18, 85, 80), (36, 255, 255)
+                traffic_hsv, (10, 140, 130), (20, 170, 160)
             )
             green_mask = cv2.inRange(
-                traffic_hsv, (40, 70, 70), (90, 255, 255)
+                traffic_hsv, (90, 130, 40), (110, 160, 70)
             )
 
             color_kernel = np.ones((3, 3), dtype=np.uint8)
@@ -1828,7 +1830,7 @@ class Bike_class:
                 )
 
                 # 排除零散的颜色噪声
-                min_color_area = max(5.0, 0.004 * w * h)
+                min_color_area = 5.0
                 valid_contours = [
                     c for c in contours
                     if cv2.contourArea(c) >= min_color_area
@@ -1855,7 +1857,7 @@ class Bike_class:
                 cv2.CHAIN_APPROX_SIMPLE
             )
 
-            min_black_area = 5000
+            min_black_area = 2000
             detected = False
 
             debug_print(f"黑色轮廓数量: {len(contours)}")
@@ -1865,22 +1867,22 @@ class Bike_class:
 
                 if area < min_black_area:
                     continue
-
+                debug_print(f"黑色轮廓面积: {area}")
                 x, y, w, h = cv2.boundingRect(contour)
 
-                if w < 50 or h < 100:
+                if w < 20 or h < 100 or x<400 or y>300:
                     continue
-
+                debug_print(f"黑色轮廓外接矩形: x={x}, y={y}, w={w}, h={h}")
                 # 筛选具有一定长宽比的矩形外框
                 ratio = max(w, h) / min(w, h)
                 if not (1.5 <= ratio <= 5.5):
                     continue
-
+                debug_print(f"黑色轮廓长宽比: {ratio}")
                 # 检查黑色轮廓与外接矩形的吻合程度
                 rectangularity = area / (w * h)
                 if rectangularity < 0.5:
                     continue
-
+                debug_print(f"黑色轮廓矩形度: {rectangularity}")
                 # 检查三种颜色是否位于同一个矩形框中
                 centers = {
                     name: get_color_center(mask, x, y, w, h)
@@ -1893,6 +1895,8 @@ class Bike_class:
                 rx, ry = centers["red"]
                 yx, yy = centers["yellow"]
                 gx, gy = centers["green"]
+
+                debug_print(f"颜色中心坐标: 红=({rx:.1f}, {ry:.1f}), 黄=({yx:.1f}, {yy:.1f}), 绿=({gx:.1f}, {gy:.1f})")
 
                 # 验证红、黄、绿的排列关系                   
                 order_valid = (
@@ -2005,7 +2009,7 @@ class Bike_class:
         if not self.waiting_for_green:
             expected_sign = TRAFFIC_LIGHT_RED
             self.last_traffic_light_sign = TRAFFIC_LIGHT_RED
-            traffic_light_sign = self.img_traffic_light_detect_time()
+            traffic_light_sign = self.img_traffic_light_detect_timeplus()
             if traffic_light_sign == expected_sign:
                 if traffic_light_sign == self.last_traffic_light_sign:
                     self.catch_traffic_light_time += 1
@@ -2149,83 +2153,87 @@ class Bike_class:
             return False
 
         try:
-            detect_center = int((block_detect_leftx + block_detect_rightx) / 2)
-            block_detect_image = self.img[
-                self.bike_args.block_detect_y
-                - self.bike_args.block_detect_delta_y:self.bike_args.block_detect_y,
-                int(block_detect_leftx):int(block_detect_rightx),
-            ]
-            block_hsv_img = cv2.cvtColor(block_detect_image, cv2.COLOR_BGR2HSV)
-            blue_mask = cv2.inRange(
-                block_hsv_img,
-                self.bike_args.blue_low,
-                self.bike_args.blue_upper,
-            )
-            block_nonzerox = np.array(blue_mask.nonzero()[1])
-            if block_nonzerox.size == 0:
-                debug_print_rate_limited(
-                    "block-no-blue",
-                    "锥桶检测区域无蓝色像素，跳过本帧检测",
-                    2.0,
+            if self.block_time == -1:
+                detect_center = int((block_detect_leftx + block_detect_rightx) / 2)
+                block_detect_image = self.img[
+                    self.bike_args.block_detect_y
+                    - self.bike_args.block_detect_delta_y:self.bike_args.block_detect_y,
+                    int(block_detect_leftx):int(block_detect_rightx),
+                ]
+                block_hsv_img = cv2.cvtColor(block_detect_image, cv2.COLOR_BGR2HSV)
+                blue_mask = cv2.inRange(
+                    block_hsv_img,
+                    self.bike_args.blue_low,
+                    self.bike_args.blue_upper,
                 )
-                return False
+                block_nonzerox = np.array(blue_mask.nonzero()[1])
+                if block_nonzerox.size == 0:
+                    debug_print_rate_limited(
+                        "block-no-blue",
+                        "锥桶检测区域无蓝色像素，跳过本帧检测",
+                        2.0,
+                    )
+                    return False
 
-            block_meanx = np.int32(np.mean(block_nonzerox))
-            contours, _ = cv2.findContours(
-                blue_mask,
-                cv2.RETR_EXTERNAL,
-                cv2.CHAIN_APPROX_SIMPLE,
-            )
-            block_list = []
-            for item in contours:
-                x, y, width, height = cv2.boundingRect(item)
-                if height >= self.bike_args.block_h_upper and width >= 13:
-                    block_list.append((x, y, width, height))
-            if len(block_list) != 1:
-                debug_print_rate_limited(
-                    "block-count",
-                    f"锥桶检测异常: block_list={block_list}",
-                    2.0,
+                block_meanx = np.int32(np.mean(block_nonzerox))
+                contours, _ = cv2.findContours(
+                    blue_mask,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE,
                 )
+                block_list = []
+                for item in contours:
+                    x, y, width, height = cv2.boundingRect(item)
+                    if height >= self.bike_args.block_h_upper and width >= 13:
+                        block_list.append((x, y, width, height))
+                if len(block_list) != 1:
+                    debug_print_rate_limited(
+                        "block-count",
+                        f"锥桶检测异常: block_list={block_list}",
+                        2.0,
+                    )
+                    return False
+
+                # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
+                if block_detect_leftx + block_meanx < detect_center:
+                    block_state = State.left
+                else:
+                    block_state = State.right
+
+                if block_state != self.last_block_state:
+                    self.catch_block_times = 0
+                    self.last_block_state = block_state
+                    return False
+
+                self.catch_block_times += 1
+                if self.catch_block_times < 2:
+                    return False
+
+                # 锥桶越靠近跑道中线，避障轨迹越贴近外侧车道线。
+                if abs(block_detect_leftx + block_meanx - detect_center) < 10:
+                    self.bike_args.shifted_x = 13
+                else:
+                    self.bike_args.shifted_x = 15
+
+                # 先确定本阶段基础偏移，再让单侧目标从当前双线中心连续起步。
+                left_control_x = np.polyval(self.left_fit, self.y1)
+                right_control_x = np.polyval(self.right_fit, self.y1)
+                if not np.isfinite((left_control_x, right_control_x)).all():
+                    return False
+                half_lane_width = int((right_control_x - left_control_x) / 2)
+                self.shift_to_center_x = (
+                    half_lane_width - self.bike_args.shifted_x
+                )
+                self.to_center_x = half_lane_width
+                self.dynamic_shift_x = self.shift_to_center_x
+
+                if self.skip_block_nums == 0:
+                    self.ser.write(self.bike_args.block_avoid_data)
+                    debug_print("检测到锥桶，发送减速指令")
+                    self.block_time = time.monotonic()
+
+            if self.block_time == -1 or time.monotonic() - self.block_time < 1.5:
                 return False
-
-            # 蓝色像素均值位于ROI左半边时，车辆改为跟随右线避障；反之亦然。
-            if block_detect_leftx + block_meanx < detect_center:
-                block_state = State.left
-            else:
-                block_state = State.right
-
-            if block_state != self.last_block_state:
-                self.catch_block_times = 0
-                self.last_block_state = block_state
-                return False
-
-            self.catch_block_times += 1
-            if self.catch_block_times < 2:
-                return False
-
-            # 锥桶越靠近跑道中线，避障轨迹越贴近外侧车道线。
-            if abs(block_detect_leftx + block_meanx - detect_center) < 10:
-                self.bike_args.shifted_x = 13
-            else:
-                self.bike_args.shifted_x = 15
-
-            # 先确定本阶段基础偏移，再让单侧目标从当前双线中心连续起步。
-            left_control_x = np.polyval(self.left_fit, self.y1)
-            right_control_x = np.polyval(self.right_fit, self.y1)
-            if not np.isfinite((left_control_x, right_control_x)).all():
-                return False
-            half_lane_width = int((right_control_x - left_control_x) / 2)
-            self.shift_to_center_x = (
-                half_lane_width - self.bike_args.shifted_x
-            )
-            self.to_center_x = half_lane_width
-            self.dynamic_shift_x = self.shift_to_center_x
-
-            if self.skip_block_nums == 0:
-                time.sleep(0.5)
-                self.ser.write(self.bike_args.block_avoid_data)
-                debug_print("检测到锥桶，发送减速指令")
 
             self.state = State.left
             debug_print(f"进入锥桶避障巡线状态: {self.state}")
