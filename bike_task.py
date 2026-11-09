@@ -102,6 +102,38 @@ TRAFFIC_LIGHT_NONE = 0
 TRAFFIC_LIGHT_RED = 1
 TRAFFIC_LIGHT_GREEN = 2
 
+TRAFFIC_LIGHT_ROI = (400, 0, 550, 200)
+TRAFFIC_LIGHT_DEBUG_VIEWS = {
+    3: ("Plus", "img_traffic_light_detect_timeplus"),
+    4: ("Pro", "_preview_traffic_light_pro"),
+}
+DEBUG_VIEW_COUNT = 3 + len(TRAFFIC_LIGHT_DEBUG_VIEWS)
+LAMP_COLORS = {"red": (0, 0, 255), "yellow": (0, 255, 255), "green": (0, 255, 0)}
+
+
+class _TrafficLightPreview:
+    """保存当前帧的诊断标记以及本视图独立的确认历史。"""
+
+    def __init__(self, frame, history):
+        self.frame = frame
+        self.history = history
+        self.status = "NO FRAME"
+        self.steps = {}
+        self.boxes = {}
+        self.dots = []
+        self.pair = None
+        self.green_gate = None
+
+    def record(self, step, detail="", *, box=None):
+        count, first_detail = self.steps.get(step, (0, detail))
+        self.steps[step] = count + 1, first_detail
+        if box is not None:
+            self.boxes.setdefault(step, box)
+
+    def dot(self, name, center):
+        if len(self.dots) < 80:
+            self.dots.append((name, center))
+
 
 class Bike_args:
     """集中保存需要现场标定的视觉参数和下位机通信数据包。"""
@@ -311,14 +343,15 @@ class Bike_class:
         self.error_x_save_list = []
         self.debug_stream_server = None
         self.debug_stream_thread = None
-        self.debug_stream_frames = (None, None, None)
-        self.debug_stream_viewers = [0, 0, 0]
+        self.debug_stream_frames = (None,) * DEBUG_VIEW_COUNT
+        self.debug_stream_viewers = [0] * DEBUG_VIEW_COUNT
         self.debug_stream_frame_id = 0
         self.debug_stream_last_update = 0.0
         # 手机热点调试默认5 FPS，降低与SSH终端争抢带宽和编码CPU。
         self.debug_stream_interval = 0.2
         self.debug_stream_lifecycle_lock = threading.Lock()
         self.debug_stream_lock = threading.Lock()
+        self.traffic_light_previews = {}
 
         # 保存最近一次检测合格的停车线，用于持续显示
         self.stop_line_debug_segments = []
@@ -1760,11 +1793,32 @@ class Bike_class:
             return TRAFFIC_LIGHT_NONE
 
     
-    def img_traffic_light_detect_timeplus(self):
+    def _confirm_traffic_light_housing(self, detected, trace):
+        confirm_frames = max(1, int(self.bike_args.traffic_light_confirm_frames))
+        history = self.traffic_black_area_list if trace is None else trace.history
+        history.append(int(detected))
+        if len(history) > confirm_frames:
+            history.pop(0)
+
+        success_ratio = sum(history) / len(history)
+        confirmed = len(history) >= confirm_frames and success_ratio >= 1.0
+        if trace is not None:
+            trace.status = (
+                "CONFIRMED" if confirmed else "WAITING FOR FRAMES" if detected else "NOT FOUND"
+            )
+        elif len(history) >= confirm_frames:
+            debug_print(f"红绿灯检测: {detected}, 连续帧成功比例: {success_ratio:.2f}")
+        return TRAFFIC_LIGHT_RED if confirmed else TRAFFIC_LIGHT_NONE
+
+    def img_traffic_light_detect_timeplus(self, *, trace=None):
         """通过黑色矩形外框、三色灯及其位置关系检测红绿灯"""
-        self.traffic_light_debug_detection = None
-        y1,y2,x1,x2 = 0,200,400,550
+        if trace is None:
+            self.traffic_light_debug_detection = None
+        log = debug_print if trace is None else lambda message: None
+        x1, y1, x2, y2 = TRAFFIC_LIGHT_ROI
         if self.img is None:
+            if trace is not None:
+                trace.history.clear()
             return TRAFFIC_LIGHT_NONE
 
         try:
@@ -1774,6 +1828,9 @@ class Bike_class:
             ]
 
             if traffic_roi.size == 0:
+                if trace is not None:
+                    trace.status = "EMPTY ROI"
+                    trace.history.clear()
                 return TRAFFIC_LIGHT_NONE
 
             traffic_hsv = cv2.cvtColor(traffic_roi, cv2.COLOR_BGR2HSV)
@@ -1797,6 +1854,8 @@ class Bike_class:
             green_mask = cv2.inRange(
                 traffic_hsv, (90, 130, 40), (110, 255, 110)
             )
+            if trace is not None:
+                raw_pixels = [cv2.countNonZero(mask) for mask in (black_mask, red_mask, yellow_mask, green_mask)]
 
             # 先闭运算：连接黑色外壳中的小断裂
             close_kernel = cv2.getStructuringElement(
@@ -1833,6 +1892,12 @@ class Bike_class:
                     cv2.MORPH_OPEN,
                     color_kernel
                 )
+            if trace is not None:
+                clean_masks = (black_mask, *color_masks.values())
+                trace.record("Mask pixels", " ".join(
+                    f"{name}={raw}/{cv2.countNonZero(mask)}"
+                    for name, raw, mask in zip("DRYG", raw_pixels, clean_masks)
+                ))
 
             #在指定矩形范围内寻找颜色区域的中心
             def get_color_center(mask, x, y, w, h):
@@ -1875,51 +1940,79 @@ class Bike_class:
             min_black_area = 2000
             detected = False
 
-            debug_print(f"黑色轮廓数量: {len(contours)}")
+            log(f"黑色轮廓数量: {len(contours)}")
+            if trace is not None:
+                trace.record("Dark contours", f"total={len(contours)}")
 
             for contour in contours:
                 area = cv2.contourArea(contour)
+                if trace is not None:
+                    x, y, w, h = cv2.boundingRect(contour)
+                    box = (x, y, w, h)
 
                 if area < min_black_area:
+                    if trace is not None:
+                        trace.record("Shell area", f"{area:.0f} < {min_black_area}", box=box)
                     continue
-                debug_print(f"黑色轮廓面积: {area}")
-                x, y, w, h = cv2.boundingRect(contour)
+                log(f"黑色轮廓面积: {area}")
+                if trace is None:
+                    x, y, w, h = cv2.boundingRect(contour)
 
                 if w < 20 or h < 90 or x < 300 - x1 or y > 100 - y1:
+                    if trace is not None:
+                        trace.record("Shell size/position", f"w={w} h={h} y={y+y1}", box=box)
                     continue
-                debug_print(f"黑色轮廓外接矩形: x={x}, y={y}, w={w}, h={h}")
+                log(f"黑色轮廓外接矩形: x={x}, y={y}, w={w}, h={h}")
                 # 筛选具有一定长宽比的矩形外框
                 ratio = max(w, h) / min(w, h)
                 if not (1.5 <= ratio <= 5.5):
+                    if trace is not None:
+                        trace.record("Shell ratio", f"{ratio:.2f} outside 1.5..5.5", box=box)
                     continue
-                debug_print(f"黑色轮廓长宽比: {ratio}")
+                log(f"黑色轮廓长宽比: {ratio}")
                 # 检查黑色轮廓与外接矩形的吻合程度
                 rectangularity = area / (w * h)
                 if rectangularity < 0.5:
+                    if trace is not None:
+                        trace.record("Shell fill", f"{rectangularity:.2f} < 0.5", box=box)
                     continue
-                debug_print(f"黑色轮廓矩形度: {rectangularity}")
+                log(f"黑色轮廓矩形度: {rectangularity}")
                 # 检查三种颜色是否位于同一个矩形框中
                 centers = {
                     name: get_color_center(mask, x, y, w, h)
                     for name, mask in color_masks.items()
                 }
+                if trace is not None:
+                    for name, center in centers.items():
+                        if center is not None:
+                            trace.dot(name, center)
 
                 if any(center is None for center in centers.values()):
+                    if trace is not None:
+                        missing = ", ".join(name for name, center in centers.items() if center is None)
+                        trace.record("Missing colors", missing, box=box)
                     continue
 
                 rx, ry = centers["red"]
                 yx, yy = centers["yellow"]
                 gx, gy = centers["green"]
 
-                debug_print(f"颜色中心坐标: 红=({rx+x1:.1f}, {ry+y1:.1f}), 黄=({yx+x1:.1f}, {yy+y1:.1f}), 绿=({gx+x1:.1f}, {gy+y1:.1f})")
+                log(f"颜色中心坐标: 红=({rx+x1:.1f}, {ry+y1:.1f}), 黄=({yx+x1:.1f}, {yy+y1:.1f}), 绿=({gx+x1:.1f}, {gy+y1:.1f})")
 
                 # 验证红、黄、绿的排列关系                   
                 order_valid = (
                     gy < yy < ry
                 )
 
-                if order_valid:
-                    detected = True
+                if not order_valid:
+                    if trace is not None:
+                        trace.record("Color order", f"G={gy:.0f} Y={yy:.0f} R={ry:.0f}", box=box)
+                    continue
+
+                detected = True
+                if trace is not None:
+                    trace.record("Housing match", f"w={w} h={h}", box=box)
+                else:
                     # 只记录显示数据；ROI坐标还原为原图坐标，不在检测图像上绘制。
                     self.traffic_light_debug_detection = (
                         self.img,
@@ -1930,37 +2023,17 @@ class Bike_class:
                             (gx + x1, gy + y1),
                         ),
                     )
-                    break
+                break
 
-            # 保留多帧确认机制
-            confirm_frames = max(
-                1, int(self.bike_args.traffic_light_confirm_frames)
-            )
-
-            # 现在保存的是每帧是否检测成功：1或0
-            history = self.traffic_black_area_list
-            history.append(1 if detected else 0)
-
-            if len(history) > confirm_frames:
-                history.pop(0)
-
-            if len(history) < confirm_frames:
-                return TRAFFIC_LIGHT_NONE
-
-            success_ratio = sum(history) / len(history)
-
-            debug_print(
-                f"红绿灯检测: {detected}, "
-                f"连续帧成功比例: {success_ratio:.2f}"
-            )
-
-            if success_ratio >= 1.0:
-                return TRAFFIC_LIGHT_RED
-
-            return TRAFFIC_LIGHT_NONE
+            return self._confirm_traffic_light_housing(detected, trace)
 
         except Exception as e:
-            debug_print(f"红绿灯检测异常: {e}")
+            if trace is not None:
+                trace.status = "DETECTION ERROR"
+                trace.history.clear()
+                trace.record("Error", type(e).__name__)
+            else:
+                debug_print(f"红绿灯检测异常: {e}")
             return TRAFFIC_LIGHT_NONE
 
     def img_traffic_light_detect_timepro(self):
@@ -3303,10 +3376,256 @@ class Bike_class:
         """在图像副本上生成三栏调试画面，不污染正式视觉数据。"""
         return np.hstack(self.build_debug_views())
 
+    def _preview_traffic_light_pro(self, *, trace):
+        """按原 Pro 的筛选条件生成诊断，使用预览自己的帧和确认历史。"""
+        x1, y1, x2, y2 = TRAFFIC_LIGHT_ROI
+        if trace.frame is None:
+            trace.history.clear()
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            roi = trace.frame[y1:y2, x1:x2]
+            if roi.size == 0:
+                trace.status = "EMPTY ROI"
+                trace.history.clear()
+                return TRAFFIC_LIGHT_NONE
+
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            yellow_mask = cv2.inRange(hsv, (8, 55, 95), (36, 255, 255))
+            red_mask = cv2.bitwise_or(
+                cv2.inRange(hsv, (0, 65, 60), (7, 255, 255)),
+                cv2.inRange(hsv, (168, 65, 60), (179, 255, 255)),
+            )
+            dark_mask = cv2.inRange(hsv, (0, 0, 0), (179, 210, 120))
+            green_mask = cv2.inRange(hsv, (85, 100, 25), (110, 255, 140))
+            color_kernel = np.ones((3, 3), dtype=np.uint8)
+            close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            raw_red = cv2.countNonZero(red_mask)
+            raw_yellow = cv2.countNonZero(yellow_mask)
+            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, color_kernel)
+            yellow_mask = cv2.morphologyEx(yellow_mask, cv2.MORPH_OPEN, color_kernel)
+            trace.record("Mask pixels", f"R={raw_red}/{cv2.countNonZero(red_mask)} "
+                         f"Y={raw_yellow}/{cv2.countNonZero(yellow_mask)}")
+
+            def find_lamp_blobs(mask, name):
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                blobs = []
+                for contour in contours:
+                    area = cv2.contourArea(contour)
+                    box = cv2.boundingRect(contour)
+                    _, by, bw, bh = box
+                    if not (20 <= area <= 550 and 8 <= bw <= 32 and 8 <= bh <= 32):
+                        trace.record("Lamp size", f"{name} area={area:.0f} w={bw} h={bh}", box=box)
+                        continue
+                    if not (0.5 <= bw / bh <= 1.8 and 15 <= by < 170):
+                        trace.record("Lamp shape/position", f"{name} w/h={bw/bh:.2f} y={by}", box=box)
+                        continue
+                    moments = cv2.moments(contour)
+                    if moments["m00"] <= 0:
+                        continue
+                    cx = moments["m10"] / moments["m00"]
+                    cy = moments["m01"] / moments["m00"]
+                    blobs.append((area, cx, cy))
+                    trace.dot(name, (cx, cy))
+                trace.record(f"{name.title()} candidates", f"total={len(blobs)}")
+                return sorted(blobs, reverse=True)
+
+            yellow_blobs = find_lamp_blobs(yellow_mask, "yellow")
+            red_blobs = find_lamp_blobs(red_mask, "red")
+            pairs = []
+            for ya, yx, yy in yellow_blobs:
+                for ra, rx, ry in red_blobs:
+                    gap = ry - yy
+                    offset = abs(yx - rx)
+                    if not (20 <= gap <= 65 and offset < min(18, 0.45 * gap)):
+                        trace.record("Pair geometry", f"dy={gap:.1f} dx={offset:.1f}")
+                        continue
+                    area_ratio = max(ya, ra) / min(ya, ra)
+                    if area_ratio > 2.5:
+                        trace.record("Pair area ratio", f"{area_ratio:.2f} > 2.5")
+                        continue
+                    score = min(ya, ra) - 0.5 * offset
+                    pairs.append((score, yx, yy, rx, ry))
+
+            pairs.sort(reverse=True)
+            trace.record("Ranked pairs", f"total={len(pairs)} limit=12")
+            roi_height, roi_width = roi.shape[:2]
+            value = hsv[:, :, 2]
+            for _, yx, yy, rx, ry in pairs[:12]:
+                gap = ry - yy
+                cx = (yx + rx) / 2
+                lx0 = max(0, round(cx - 0.6 * gap))
+                lx1 = min(roi_width, round(cx + 0.6 * gap))
+                ly0 = max(0, round(yy - 1.55 * gap))
+                ly1 = min(roi_height, round(ry + 0.6 * gap))
+                if lx1 <= lx0 or ly1 <= ly0:
+                    continue
+
+                if trace.pair is None:
+                    trace.pair = ((yx, yy), (rx, ry))
+                search_box = (lx0, ly0, lx1 - lx0, ly1 - ly0)
+                trace.record("Pair search", f"dy={gap:.1f}", box=search_box)
+
+                local_dark = np.zeros_like(dark_mask)
+                local_dark[ly0:ly1, lx0:lx1] = dark_mask[ly0:ly1, lx0:lx1]
+                local_dark = cv2.morphologyEx(local_dark, cv2.MORPH_CLOSE, close_kernel)
+                local_dark = cv2.morphologyEx(local_dark, cv2.MORPH_OPEN, open_kernel)
+                contours, _ = cv2.findContours(local_dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not contours:
+                    trace.record("No dark contours")
+
+                for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:6]:
+                    area = cv2.contourArea(contour)
+                    box = cv2.boundingRect(contour)
+                    x, y, w, h = box
+                    if area < 2000:
+                        trace.record("Shell area", f"{area:.0f} < 2000", box=box)
+                        continue
+                    if w < 20 or h < 90 or y + y1 > 100:
+                        trace.record("Shell size/position", f"w={w} h={h} y={y+y1}", box=box)
+                        continue
+                    ratio = max(w, h) / min(w, h)
+                    rectangularity = area / (w * h)
+                    if not (1.5 <= ratio <= 5.5 and rectangularity >= 0.5):
+                        trace.record("Shell shape", f"ratio={ratio:.2f} fill={rectangularity:.2f}", box=box)
+                        continue
+                    if not (x <= yx <= x+w and x <= rx <= x+w and y <= yy <= y+h and y <= ry <= y+h):
+                        trace.record("Lamps outside box", box=box)
+                        continue
+
+                    trim = max(2, round(w * 0.14))
+                    inside = value[y:y+h, x+trim:x+w-trim]
+                    left = value[y:y+h, max(0, x-15):max(0, x-4)]
+                    right = value[y:y+h, min(roi_width, x+w+4):min(roi_width, x+w+15)]
+                    if not (inside.size and left.size and right.size):
+                        trace.record("Contrast unavailable", f"left={left.shape[1]}px right={right.shape[1]}px",
+                                     box=box)
+                        continue
+                    contrast = (np.median(left) + np.median(right)) / 2 - np.median(inside)
+                    if contrast < 40:
+                        trace.record("Low contrast", f"{contrast:.1f} < 40", box=box)
+                        continue
+
+                    green_center = (round(cx), round(yy - gap))
+                    green_radius = max(4, round(0.42 * gap))
+                    green_gate = np.zeros_like(green_mask)
+                    cv2.circle(green_gate, green_center, green_radius, 255, -1)
+                    green_slot = cv2.bitwise_and(green_mask, green_gate)
+                    green_slot = cv2.morphologyEx(green_slot, cv2.MORPH_OPEN, color_kernel)
+                    green_contours, _ = cv2.findContours(green_slot, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    measured = None
+                    if green_contours:
+                        moments = cv2.moments(max(green_contours, key=cv2.contourArea))
+                        if moments["m00"] > 0:
+                            measured = (moments["m10"] / moments["m00"], moments["m01"] / moments["m00"])
+
+                    trace.pair = ((yx, yy), (rx, ry))
+                    trace.boxes["Pair search"] = search_box
+                    trace.steps["Pair search"] = trace.steps["Pair search"][0], f"dy={gap:.1f}"
+                    trace.green_gate = (green_center, green_radius, measured)
+                    trace.record("Housing match", f"contrast={contrast:.1f} >= 40", box=box)
+                    trace.record("Green measured" if measured is not None else "Green predicted")
+                    return self._confirm_traffic_light_housing(True, trace)
+
+            return self._confirm_traffic_light_housing(False, trace)
+        except Exception as e:
+            trace.status = "DETECTION ERROR"
+            trace.history.clear()
+            trace.record("Error", type(e).__name__)
+            return TRAFFIC_LIGHT_NONE
+
+    def _build_traffic_light_preview(self, name, trace):
+        width, height = self.img_size
+        source = trace.frame
+        has_image = source is not None and source.size > 0
+        if has_image:
+            frame = cv2.resize(source, self.img_size)
+        else:
+            frame = np.zeros((height, width, 3), dtype=np.uint8)
+
+        panel_top = height // 2 - 20
+        frame[panel_top:] //= 3
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        white = (245, 245, 245)
+        cv2.putText(frame, f"{name} PREVIEW  |  {trace.status}",
+                    (10, panel_top + 22), font, 0.6, white, 1, cv2.LINE_AA)
+        streak = 0
+        for hit in reversed(trace.history):
+            if not hit:
+                break
+            streak += 1
+        required = max(1, int(self.bike_args.traffic_light_confirm_frames))
+        cv2.putText(frame, f"Consecutive matches: {streak}/{required}",
+                    (10, panel_top + 43), font, 0.48, white, 1, cv2.LINE_AA)
+
+        step_numbers = {}
+        column_width = width if len(trace.steps) <= 9 else width // 2
+        for index, (step, (count, detail)) in enumerate(trace.steps.items()):
+            step_numbers[step] = index + 1
+            column, row = divmod(index, 9)
+            text = f"{index+1:02d} {step}"
+            if count > 1:
+                text += f" x{count}"
+            if detail:
+                text += f"  {detail}"
+            text_width = cv2.getTextSize(text, font, 0.42, 1)[0][0]
+            text_scale = 0.42 * min(1, (column_width - 20) / text_width)
+            cv2.putText(frame, text, (10 + column * column_width, panel_top + 64 + row * 19),
+                        font, text_scale, white, 1, cv2.LINE_AA)
+
+        if not has_image:
+            return frame
+
+        x1, y1, x2, y2 = TRAFFIC_LIGHT_ROI
+        source_height, source_width = source.shape[:2]
+        scale_x, scale_y = width / source_width, height / source_height
+
+        def point(x, y):
+            return round((x + x1) * scale_x), round((y + y1) * scale_y)
+
+        if source_width > x1 and source_height > y1:
+            cv2.rectangle(frame, point(0, 0),
+                          point(min(x2, source_width) - x1 - 1, min(y2, source_height) - y1 - 1),
+                          (185, 185, 185), 1)
+
+        for step, (x, y, w, h) in trace.boxes.items():
+            color = (0, 140, 255)
+            label_x, label_y = point(x, y)
+            if step == "Pair search":
+                color = (255, 255, 0)
+                label_x = min(width - 22, point(x + w - 1, y)[0])
+            elif step == "Housing match":
+                color = (255, 140, 0)
+            cv2.rectangle(frame, point(x, y), point(x + w - 1, y + h - 1), color, 2)
+            label = f"{step_numbers[step]:02d}"
+            origin = (label_x + 3, label_y + 13)
+            cv2.putText(frame, label, origin, font, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, label, origin, font, 0.42, color, 1, cv2.LINE_AA)
+
+        if trace.pair is not None:
+            yellow, red = trace.pair
+            cv2.line(frame, point(*yellow), point(*red), (255, 255, 0), 1, cv2.LINE_AA)
+            cv2.circle(frame, point(*yellow), 4, LAMP_COLORS["yellow"], -1)
+            cv2.circle(frame, point(*red), 4, LAMP_COLORS["red"], -1)
+
+        for color, center in trace.dots:
+            cv2.circle(frame, point(*center), 4, LAMP_COLORS[color], -1)
+
+        if trace.green_gate is not None:
+            center, radius, measured = trace.green_gate
+            cv2.ellipse(frame, point(*center), (round(radius * scale_x), round(radius * scale_y)),
+                        0, 0, 360, LAMP_COLORS["green"], 1)
+            if measured is None:
+                cv2.circle(frame, point(*center), 5, LAMP_COLORS["green"], 1)
+            else:
+                cv2.circle(frame, point(*measured), 4, LAMP_COLORS["green"], -1)
+        return frame
+
     def get_debug_pixel(self, view, x, y):
         """读取调试视图指定坐标处的 BGR、RGB 和 OpenCV HSV。"""
 
-        if view == 0:
+        if view == 0 or view in TRAFFIC_LIGHT_DEBUG_VIEWS:
             frame = self.img
         elif view == 1:
             frame = self.warp_img
@@ -3319,20 +3638,27 @@ class Bike_class:
             return None
 
         height, width = frame.shape[:2]
+        pixel_x, pixel_y = x, y
+        if view in TRAFFIC_LIGHT_DEBUG_VIEWS:
+            display_width, display_height = self.img_size
+            if not (0 <= x < display_width and 0 <= y < display_height):
+                return None
+            pixel_x = x * width // display_width
+            pixel_y = y * height // display_height
 
-        if x < 0 or x >= width or y < 0 or y >= height:
+        if not (0 <= pixel_x < width and 0 <= pixel_y < height):
             return None
 
         # edges 是单通道灰度图
         if len(frame.shape) == 2:
-            value = int(frame[y, x])
+            value = int(frame[pixel_y, pixel_x])
             b = value
             g = value
             r = value
 
         else:
             # OpenCV 图像内部排列是 BGR
-            b, g, r = frame[y, x][:3]
+            b, g, r = frame[pixel_y, pixel_x][:3]
             b = int(b)
             g = int(g)
             r = int(r)
@@ -3363,10 +3689,6 @@ class Bike_class:
         if stream_server is None:
             return False
 
-        now = time.monotonic()
-        if now - self.debug_stream_last_update < self.debug_stream_interval:
-            return True
-
         with self.debug_stream_lock:
             if self.debug_stream_server is not stream_server:
                 return False
@@ -3375,19 +3697,43 @@ class Bike_class:
                 for index, viewer_count in enumerate(self.debug_stream_viewers)
                 if viewer_count > 0
             )
-            encoded_frames = list(self.debug_stream_frames)
+            previous = getattr(self, "traffic_light_previews", {})
+
+        # 每张相机帧只统计一次。传输限帧时，确认窗口仍按相机帧推进。
+        previews = {}
+        for view in active_views:
+            if view not in TRAFFIC_LIGHT_DEBUG_VIEWS:
+                continue
+            trace = previous.get(view)
+            if trace is None or trace.frame is not self.img:
+                trace = _TrafficLightPreview(self.img, [] if trace is None else trace.history)
+                _, detector = TRAFFIC_LIGHT_DEBUG_VIEWS[view]
+                getattr(self, detector)(trace=trace)
+            previews[view] = trace
+        if previews or previous:
+            with self.debug_stream_lock:
+                if self.debug_stream_server is not stream_server:
+                    return False
+                self.traffic_light_previews = previews
+
         if not active_views:
             # 没有浏览器观看时不做JPEG编码，避免无意义占用控制主循环CPU。
             return True
 
-        debug_views = self.build_debug_views()
+        now = time.monotonic()
+        if now - self.debug_stream_last_update < self.debug_stream_interval:
+            return True
+
+        debug_views = self.build_debug_views() if any(view < 3 for view in active_views) else ()
+        encoded_frames = {}
         encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 60]
         for view in active_views:
-            encode_ok, encoded_frame = cv2.imencode(
-                ".jpg",
-                debug_views[view],
-                encode_params,
-            )
+            if view in previews:
+                name, _ = TRAFFIC_LIGHT_DEBUG_VIEWS[view]
+                frame = self._build_traffic_light_preview(name, previews[view])
+            else:
+                frame = debug_views[view]
+            encode_ok, encoded_frame = cv2.imencode(".jpg", frame, encode_params)
             if not encode_ok:
                 return False
             encoded_frames[view] = encoded_frame.tobytes()
@@ -3396,7 +3742,11 @@ class Bike_class:
             # 停止或重启期间完成的旧编码不能重新写回新一代服务。
             if self.debug_stream_server is not stream_server:
                 return False
-            self.debug_stream_frames = tuple(encoded_frames)
+            frames = list(self.debug_stream_frames)
+            for view, frame in encoded_frames.items():
+                if self.debug_stream_viewers[view] > 0:
+                    frames[view] = frame
+            self.debug_stream_frames = tuple(frames)
             self.debug_stream_frame_id += 1
             self.debug_stream_last_update = now
         return True
@@ -3595,7 +3945,7 @@ class Bike_class:
                 try:
                     params = parse_qs(query_string)
                     view = int(params.get("view", ["0"])[0])
-                    if view not in (0, 1, 2):
+                    if not 0 <= view < DEBUG_VIEW_COUNT:
                         raise ValueError
                 except (TypeError, ValueError):
                     self.send_error(400, "invalid stream view")
@@ -3607,6 +3957,10 @@ class Bike_class:
                     if bike.debug_stream_server is not self.server:
                         self.close_connection = True
                         return
+                    if view in TRAFFIC_LIGHT_DEBUG_VIEWS and bike.debug_stream_viewers[view] == 0:
+                        frames = list(bike.debug_stream_frames)
+                        frames[view] = None
+                        bike.debug_stream_frames = tuple(frames)
                     bike.debug_stream_viewers[view] += 1
                     registered_viewer = True
                 try:
@@ -3754,8 +4108,9 @@ class Bike_class:
         if thread is not None:
             thread.join(timeout=1)
         with self.debug_stream_lock:
-            self.debug_stream_frames = (None, None, None)
-            self.debug_stream_viewers = [0, 0, 0]
+            self.debug_stream_frames = (None,) * DEBUG_VIEW_COUNT
+            self.debug_stream_viewers = [0] * DEBUG_VIEW_COUNT
+            self.traffic_light_previews = {}
         debug_print("远程视觉调试已关闭")
         return True
 

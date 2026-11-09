@@ -273,6 +273,8 @@
             <option value="0">相机处理图（self.img）</option>
             <option value="1">鸟瞰图（self.warp_img）</option>
             <option value="2">边缘图（self.edges）</option>
+            <option value="3">红绿灯检测 · Plus</option>
+            <option value="4">红绿灯检测 · Pro</option>
           </select>
           <button type="button" class="tool active" data-tool="line">直线</button>
           <button type="button" class="tool" data-tool="rect">方框</button>
@@ -306,6 +308,11 @@
           </div>
         </div>
 
+        <p id="trafficLightLegend" class="hint" hidden>
+          检测预览独立运行。灰框为检测范围，青框和连线为 Pro 的配对搜索区域，橙框为被淘汰的示例，蓝框为本帧通过的灯壳。<br>
+          红、黄、绿实心点为实测色块中心。Pro 的绿环为搜索范围，小空心绿点为未找到绿色时的预测位置。<br>
+          框上的编号对应画面下方的阶段和实测值。Mask pixels 显示形态学处理前后的像素数。<span id="trafficLightSteps"></span>
+        </p>
         <p class="hint">
           单击画面会固定显示该点的 BGR/HSV；拖动可填写坐标，松开后点击“添加标注”，也可直接输入整数坐标。
           方框显示宽高，直线显示 Δx、Δy 和长度。所有标注只保存在当前浏览器，不会写入正式视觉帧。
@@ -386,7 +393,7 @@
     const WIDTH = 640;
     const HEIGHT = 480;
     const STORAGE_KEY = "bike-debug-annotations-v1";
-    const viewNames = ["相机处理图", "鸟瞰图", "边缘图"];
+    const viewNames = ["相机处理图", "鸟瞰图", "边缘图", "红绿灯检测 · Plus", "红绿灯检测 · Pro"];
     const typeNames = { line: "直线", rect: "方框", crosshair: "十字线" };
     const taskNames = {
       0: "红绿灯",
@@ -404,6 +411,8 @@
     const canvas = document.querySelector("#overlay");
     const context = canvas.getContext("2d");
     const viewSelect = document.querySelector("#viewSelect");
+    const trafficLightLegend = document.querySelector("#trafficLightLegend");
+    const trafficLightSteps = document.querySelector("#trafficLightSteps");
     const statusDot = document.querySelector("#statusDot");
     const streamStatus = document.querySelector("#streamStatus");
     const cursorPosition = document.querySelector("#cursorPosition");
@@ -923,6 +932,10 @@
     }
 
     function setView(index) {
+      trafficLightLegend.hidden = index !== 3 && index !== 4;
+      trafficLightSteps.textContent = index === 3
+        ? "Plus 依次检查深色灯壳、框内三色和上下顺序。Missing colors 会列出缺失的颜色。"
+        : "Pro 依次检查红黄候选、配对、灯壳和亮度对比。Green predicted 表示绿色缺失，但仍可确认灯体。";
       if (streamView !== index) {
         streamView = index;
         streamReconnectDelay = 1000;

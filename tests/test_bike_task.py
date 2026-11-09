@@ -27,6 +27,7 @@ def _load_bike_task():
     cv2_stub = types.ModuleType("cv2")
     cv2_stub.VideoCapture = lambda *args: None
     cv2_stub.FONT_HERSHEY_SIMPLEX = 0
+    cv2_stub.LINE_AA = 16
     cv2_stub.IMWRITE_JPEG_QUALITY = 1
     cv2_stub.COLOR_BGR2HSV = 2
     cv2_stub.circle = lambda frame, *args, **kwargs: frame
@@ -1197,10 +1198,11 @@ class BikeTaskTests(unittest.TestCase):
         bike.x_error = -5.0
         bike.control_target_valid = True
         bike.x_error1 = -12
+        bike.stop_line_debug_segments = []
         bike.debug_stream_server = None
         bike.debug_stream_thread = None
-        bike.debug_stream_frames = (None, None, None)
-        bike.debug_stream_viewers = [0, 0, 0]
+        bike.debug_stream_frames = (None,) * 5
+        bike.debug_stream_viewers = [0] * 5
         bike.debug_stream_frame_id = 0
         bike.debug_stream_last_update = 0.0
         bike.debug_stream_interval = 0.0
@@ -1290,7 +1292,7 @@ class BikeTaskTests(unittest.TestCase):
                 ) as encoder:
                     self.assertTrue(bike.update_debug_stream())
                 self.assertEqual(bike.debug_stream_frame_id, 1)
-                self.assertEqual(len(bike.debug_stream_frames), 3)
+                self.assertEqual(len(bike.debug_stream_frames), 5)
                 encoder.assert_called_once()
                 self.assertEqual(
                     encoder.call_args.args[2],
@@ -1352,6 +1354,69 @@ class BikeTaskTests(unittest.TestCase):
 
         self.assertEqual(bike.debug_stream_frames, (None, None, None))
         self.assertEqual(bike.debug_stream_frame_id, 0)
+
+    @unittest.skipIf(real_cv2 is None, "OpenCV unavailable")
+    def test_traffic_light_preview_marks_detection_steps_and_keeps_history_separate(self):
+        bike = self.make_bike()
+        bike.bike_args.traffic_light_confirm_frames = 2
+        bike.traffic_black_area_list = [2350.0]
+        bike.traffic_light_debug_detection = None
+        bike.debug_stream_server = object()
+        bike.debug_stream_frames = (None,) * 5
+        bike.debug_stream_viewers = [0, 0, 0, 1, 1]
+        bike.debug_stream_frame_id = 0
+        bike.debug_stream_last_update = 0.0
+        bike.debug_stream_interval = 0.0
+        bike.debug_stream_lock = threading.Lock()
+        bike.ser = _SerialRecorder()
+
+        hsv = np.full((480, 640, 3), (0, 0, 210), dtype=np.uint8)
+        real_cv2.rectangle(hsv, (448, 27), (502, 170), (115, 140, 78), -1)
+        real_cv2.circle(hsv, (475, 100), 9, (25, 160, 220), -1)
+        real_cv2.circle(hsv, (475, 138), 9, (0, 200, 220), -1)
+        frame = real_cv2.cvtColor(hsv, real_cv2.COLOR_HSV2BGR)
+        bike.img = frame.copy()
+
+        with patch.object(bike_task, "cv2", real_cv2):
+            self.assertTrue(bike.update_debug_stream())
+            plus, pro = (bike.traffic_light_previews[view] for view in (3, 4))
+            self.assertIn("Missing colors", plus.steps)
+            self.assertIn("Green predicted", pro.steps)
+            self.assertEqual(pro.status, "WAITING FOR FRAMES")
+            self.assertEqual(pro.history, [1])
+            self.assertIsNotNone(bike.debug_stream_frames[3])
+            self.assertIsNotNone(bike.debug_stream_frames[4])
+            overlay = bike._build_traffic_light_preview("Pro", pro)
+            np.testing.assert_array_equal(overlay[57, 475], [0, 255, 0])
+            np.testing.assert_array_equal(overlay[62, 475], frame[62, 475])
+
+            self.assertTrue(bike.update_debug_stream())
+            self.assertEqual(pro.history, [1])
+            bike.img = frame.copy()
+            self.assertTrue(bike.update_debug_stream())
+            self.assertEqual(bike.traffic_light_previews[4].status, "CONFIRMED")
+            np.testing.assert_array_equal(bike.img, frame)
+            self.assertEqual(bike.get_debug_pixel(4, 475, 138)["bgr"], frame[138, 475].tolist())
+
+        self.assertEqual(bike.traffic_black_area_list, [2350.0])
+        self.assertIsNone(bike.traffic_light_debug_detection)
+        self.assertEqual(bike.ser.writes, [])
+
+    def test_traffic_light_preview_stream_encodes_only_the_subscribed_view(self):
+        bike = self.make_bike()
+        bike.bike_args.traffic_light_confirm_frames = 1
+        bike.img = None
+        bike.debug_stream_server = object()
+        bike.debug_stream_frames = (None,) * 5
+        bike.debug_stream_viewers = [0, 0, 0, 0, 1]
+        bike.debug_stream_frame_id = 0
+        bike.debug_stream_last_update = 0.0
+        bike.debug_stream_interval = 0.0
+        bike.debug_stream_lock = threading.Lock()
+
+        self.assertTrue(bike.update_debug_stream())
+        self.assertEqual(bike.debug_stream_frames, (None, None, None, None, b"jpeg"))
+        self.assertEqual(bike.traffic_light_previews[4].status, "NO FRAME")
 
     def test_debug_pixel_returns_bgr_rgb_and_hsv(self):
         bike = self.make_bike()
