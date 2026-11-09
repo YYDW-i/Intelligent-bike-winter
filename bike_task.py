@@ -139,8 +139,8 @@ class Bike_args:
         self.traffic_light_min_area = 20
 
         #self.traffic_time_black_area = 330  #中午的红绿灯黑色阈值
-        #self.traffic_time_black_area = 200 #350      #下午晚的红绿灯黑色阈值
-        self.traffic_time_black_area = 200  #上午的红绿灯黑色阈值
+        self.traffic_time_black_area = 500 #350      #下午晚的红绿灯黑色阈值
+        #self.traffic_time_black_area = 200  #上午的红绿灯黑色阈值
 
         self.stop_yellow_area = 0.04  # 中午的停车线面积占比阈值
         #self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
@@ -152,7 +152,7 @@ class Bike_args:
         self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
         # 锥桶检测参数
-        self.block_detect_y = 140
+        self.block_detect_y = 120
         self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
@@ -235,7 +235,7 @@ class Bike_class:
         self.lane_pair_valid = False
         self.skip_frame_times = 0
 
-        self.initial_skip_frame_times_deviate = 120
+        self.initial_skip_frame_times_deviate = 100
         self.initial_skip_frame_times_back = 100
 
         self.shift_to_center_x = 0
@@ -1196,7 +1196,7 @@ class Bike_class:
         if self.side_rest_start_flag == 1:
             self.y = 370
             self.side_rest_time += 1
-            if self.side_rest_time >= 70:
+            if self.side_rest_time >= 50:
                 self.side_rest_time = 0
                 self.side_rest_start_flag = 0
                 if self.state == State.left:
@@ -1763,13 +1763,14 @@ class Bike_class:
     def img_traffic_light_detect_timeplus(self):
         """通过黑色矩形外框、三色灯及其位置关系检测红绿灯"""
         self.traffic_light_debug_detection = None
+        y1,y2,x1,x2 = 0,200,400,550
         if self.img is None:
             return TRAFFIC_LIGHT_NONE
 
         try:
             traffic_roi = self.img[
-                0:400, 
-                0:self.img.shape[1]
+                y1:y2,
+                x1:x2
             ]
 
             if traffic_roi.size == 0:
@@ -1781,32 +1782,44 @@ class Bike_class:
             black_mask = cv2.inRange(
                 traffic_hsv,
                 (100, 100, 50),
-                (120, 150, 100)
-            )
-
-            kernel = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (5, 5)
-            )
-            black_mask = cv2.morphologyEx(
-                black_mask, cv2.MORPH_OPEN, kernel
-            )
-            black_mask = cv2.morphologyEx(
-                black_mask, cv2.MORPH_CLOSE, kernel
+                (120, 180, 120)
             )
 
             # 提取红、黄、绿三种颜色      
             red_mask = cv2.bitwise_or(
-                cv2.inRange(traffic_hsv, (0, 90, 80), (10, 255, 255)),
+                cv2.inRange(traffic_hsv, (0, 90, 80), (20, 255, 255)),
                 cv2.inRange(traffic_hsv, (170, 90, 80), (179, 255, 255))
             )
 
             yellow_mask = cv2.inRange(
-                traffic_hsv, (10, 140, 130), (20, 170, 160)
+                traffic_hsv, (10, 120, 130), (30, 180, 255)
             )
             green_mask = cv2.inRange(
-                traffic_hsv, (90, 130, 40), (110, 160, 70)
+                traffic_hsv, (90, 130, 40), (110, 255, 110)
             )
 
+            # 先闭运算：连接黑色外壳中的小断裂
+            close_kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (5, 5)
+            )
+
+            black_mask = cv2.morphologyEx(
+                black_mask,
+                cv2.MORPH_CLOSE,
+                close_kernel
+            )
+
+            # 再开运算：去除孤立噪声
+            open_kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (3, 3)
+            )
+
+            black_mask = cv2.morphologyEx(
+                black_mask,
+                cv2.MORPH_OPEN,
+                open_kernel
+            )
+            
             color_kernel = np.ones((3, 3), dtype=np.uint8)
             color_masks = {
                 "red": red_mask,
@@ -1872,7 +1885,7 @@ class Bike_class:
                 debug_print(f"黑色轮廓面积: {area}")
                 x, y, w, h = cv2.boundingRect(contour)
 
-                if w < 20 or h < 100 or x<400 or y>300:
+                if w < 20 or h < 90 or x < 300 - x1 or y > 100 - y1:
                     continue
                 debug_print(f"黑色轮廓外接矩形: x={x}, y={y}, w={w}, h={h}")
                 # 筛选具有一定长宽比的矩形外框
@@ -1898,7 +1911,7 @@ class Bike_class:
                 yx, yy = centers["yellow"]
                 gx, gy = centers["green"]
 
-                debug_print(f"颜色中心坐标: 红=({rx:.1f}, {ry:.1f}), 黄=({yx:.1f}, {yy:.1f}), 绿=({gx:.1f}, {gy:.1f})")
+                debug_print(f"颜色中心坐标: 红=({rx+x1:.1f}, {ry+y1:.1f}), 黄=({yx+x1:.1f}, {yy+y1:.1f}), 绿=({gx+x1:.1f}, {gy+y1:.1f})")
 
                 # 验证红、黄、绿的排列关系                   
                 order_valid = (
@@ -1910,11 +1923,11 @@ class Bike_class:
                     # 只记录显示数据；ROI坐标还原为原图坐标，不在检测图像上绘制。
                     self.traffic_light_debug_detection = (
                         self.img,
-                        (x + 400, y + 100, w, h),
+                        (x + x1, y + y1, w, h),
                         (
-                            (rx + 400, ry + 100),
-                            (yx + 400, yy + 100),
-                            (gx + 400, gy + 100),
+                            (rx + x1, ry + y1),
+                            (yx + x1, yy + y1),
+                            (gx + x1, gy + y1),
                         ),
                     )
                     break
@@ -1950,6 +1963,488 @@ class Bike_class:
             debug_print(f"红绿灯检测异常: {e}")
             return TRAFFIC_LIGHT_NONE
 
+    def img_traffic_light_detect_timepro(self):
+        """
+        红绿灯检测：
+        1. 提取红、黄灯候选
+        2. 根据灯位关系进行配对
+        3. 在配对区域内验证深色外壳
+        4. 在上方预期灯位寻找绿色候选
+        5. 多帧确认后返回
+        """
+
+        self.traffic_light_debug_detection = None
+
+        # ROI：原图坐标
+        y1, y2, x1, x2 = 0, 200, 400, 550
+
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            traffic_roi = self.img[y1:y2, x1:x2]
+
+            if traffic_roi.size == 0:
+                return TRAFFIC_LIGHT_NONE
+
+            traffic_hsv = cv2.cvtColor(
+                traffic_roi,
+                cv2.COLOR_BGR2HSV
+            )
+
+            # ==========================================
+            # 1. 提取红、黄、绿及深色区域
+            # ==========================================
+
+            # 黄色：适当降低饱和度下限
+            yellow_mask = cv2.inRange(
+                traffic_hsv,
+                (8, 55, 95),
+                (36, 255, 255)
+            )
+
+            # 红色：避免与黄色H区间重叠
+            red_mask = cv2.bitwise_or(
+                cv2.inRange(
+                    traffic_hsv,
+                    (0, 65, 60),
+                    (7, 255, 255)
+                ),
+                cv2.inRange(
+                    traffic_hsv,
+                    (168, 65, 60),
+                    (179, 255, 255)
+                )
+            )
+
+            # 深色区域：仅用于后续局部外壳验证
+            dark_mask = cv2.inRange(
+                traffic_hsv,
+                (0, 0, 0),
+                (179, 210, 120)
+            )
+
+            # 绿色候选：后续只检查上方预期灯位
+            green_mask = cv2.inRange(
+                traffic_hsv,
+                (85, 100, 25),
+                (110, 255, 140)
+            )
+
+            # ==========================================
+            # 2. 形态学处理
+            # ==========================================
+
+            color_kernel = np.ones(
+                (3, 3),
+                dtype=np.uint8
+            )
+
+            red_mask = cv2.morphologyEx(
+                red_mask,
+                cv2.MORPH_OPEN,
+                color_kernel
+            )
+
+            yellow_mask = cv2.morphologyEx(
+                yellow_mask,
+                cv2.MORPH_OPEN,
+                color_kernel
+            )
+
+            close_kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE,
+                (5, 5)
+            )
+
+            open_kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE,
+                (3, 3)
+            )
+
+            # ==========================================
+            # 3. 提取圆形灯位候选
+            # ==========================================
+
+            def find_lamp_blobs(mask):
+
+                contours, _ = cv2.findContours(
+                    mask,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE
+                )
+
+                result = []
+
+                for contour in contours:
+
+                    area = cv2.contourArea(contour)
+
+                    bx, by, bw, bh = cv2.boundingRect(
+                        contour
+                    )
+
+                    # 排除过小、过大的颜色区域
+                    if not (
+                        20 <= area <= 550
+                        and 8 <= bw <= 32
+                        and 8 <= bh <= 32
+                    ):
+                        continue
+
+                    # 灯位应近似圆形
+                    if not (
+                        0.5 <= bw / bh <= 1.8
+                        and 15 <= by < 170
+                    ):
+                        continue
+
+                    moments = cv2.moments(contour)
+
+                    if moments["m00"] <= 0:
+                        continue
+
+                    cx = moments["m10"] / moments["m00"]
+                    cy = moments["m01"] / moments["m00"]
+
+                    result.append((area, cx, cy))
+
+                return sorted(result, reverse=True)
+
+            yellow_blobs = find_lamp_blobs(
+                yellow_mask
+            )
+
+            red_blobs = find_lamp_blobs(
+                red_mask
+            )
+
+            # ==========================================
+            # 4. 黄灯与红灯配对
+            # ==========================================
+
+            pairs = []
+
+            for ya, yx, yy in yellow_blobs:
+
+                for ra, rx, ry in red_blobs:
+
+                    # 红灯应该位于黄灯下方
+                    gap = ry - yy
+
+                    # 检查纵向距离和横向对齐
+                    if not (
+                        20 <= gap <= 65
+                        and abs(yx - rx) < min(
+                            18, 0.45 * gap
+                        )
+                    ):
+                        continue
+
+                    # 两个灯的面积不应差异过大
+                    if max(ya, ra) / min(ya, ra) > 2.5:
+                        continue
+
+                    score = (
+                        min(ya, ra)
+                        - 0.5 * abs(yx - rx)
+                    )
+
+                    pairs.append((
+                        score, yx, yy, rx, ry
+                    ))
+
+            # 优先验证较可信的灯位配对
+            pairs.sort(reverse=True)
+
+            detected = False
+
+            value = traffic_hsv[:, :, 2]
+
+            # ==========================================
+            # 5. 根据灯位配对寻找局部深色外壳
+            # ==========================================
+
+            for _, yx, yy, rx, ry in pairs[:12]:
+
+                gap = ry - yy
+
+                cx = (yx + rx) / 2
+
+                # 根据黄红灯位的间距估计外壳区域
+                lx0 = max(
+                    0,
+                    int(round(cx - 0.6 * gap))
+                )
+
+                lx1 = min(
+                    traffic_roi.shape[1],
+                    int(round(cx + 0.6 * gap))
+                )
+
+                ly0 = max(
+                    0,
+                    int(round(yy - 1.55 * gap))
+                )
+
+                ly1 = min(
+                    traffic_roi.shape[0],
+                    int(round(ry + 0.6 * gap))
+                )
+
+                if lx1 <= lx0 or ly1 <= ly0:
+                    continue
+
+                # 只保留配对区域中的深色像素
+                local_dark = np.zeros_like(
+                    dark_mask
+                )
+
+                local_dark[ly0:ly1, lx0:lx1] = (
+                    dark_mask[ly0:ly1, lx0:lx1]
+                )
+
+                # 先闭后开，修复局部外壳的小断裂
+                local_dark = cv2.morphologyEx(
+                    local_dark,
+                    cv2.MORPH_CLOSE,
+                    close_kernel
+                )
+
+                local_dark = cv2.morphologyEx(
+                    local_dark,
+                    cv2.MORPH_OPEN,
+                    open_kernel
+                )
+
+                contours, _ = cv2.findContours(
+                    local_dark,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE
+                )
+
+                # 优先检查面积较大的深色轮廓
+                contours = sorted(
+                    contours,
+                    key=cv2.contourArea,
+                    reverse=True
+                )
+
+                for contour in contours[:6]:
+
+                    area = cv2.contourArea(contour)
+
+                    if area < 2000:
+                        continue
+
+                    x, y, w, h = cv2.boundingRect(
+                        contour
+                    )
+
+                    # 保留原来的外壳尺寸要求
+                    if (
+                        w < 20
+                        or h < 90
+                        or y + y1 > 100
+                    ):
+                        continue
+
+                    ratio = max(w, h) / min(w, h)
+
+                    rectangularity = area / (w * h)
+
+                    if not (
+                        1.5 <= ratio <= 5.5
+                        and rectangularity >= 0.5
+                    ):
+                        continue
+
+                    # 红、黄灯中心必须位于候选外壳内
+                    if not (
+                        x <= yx <= x + w
+                        and x <= rx <= x + w
+                        and y <= yy <= y + h
+                        and y <= ry <= y + h
+                    ):
+                        continue
+
+                    # ==================================
+                    # 6. 深色外壳亮度对比验证
+                    # ==================================
+
+                    # 检查灯壳是否明显暗于左右背景
+                    trim = max(
+                        2,
+                        round(w * 0.14)
+                    )
+
+                    inside = value[
+                        y:y+h,
+                        x+trim:x+w-trim
+                    ]
+
+                    left = value[
+                        y:y+h,
+                        max(0, x-15):max(0, x-4)
+                    ]
+
+                    right = value[
+                        y:y+h,
+                        min(value.shape[1], x+w+4):
+                        min(value.shape[1], x+w+15)
+                    ]
+
+                    if not (
+                        inside.size
+                        and left.size
+                        and right.size
+                    ):
+                        continue
+
+                    contrast = (
+                        (np.median(left) + np.median(right)) / 2
+                        - np.median(inside)
+                    )
+
+                    if contrast < 40:
+                        continue
+
+                    # ==================================
+                    # 7. 只在上方灯位寻找绿色候选
+                    # ==================================
+
+                    green_gate = np.zeros_like(
+                        green_mask
+                    )
+
+                    # 预测绿色灯位中心
+                    green_center_est = (
+                        int(round(cx)),
+                        int(round(yy - gap))
+                    )
+
+                    # 在预测中心周围划定圆形搜索区域
+                    cv2.circle(
+                        green_gate,
+                        green_center_est,
+                        max(4, int(round(0.42 * gap))),
+                        255,
+                        -1
+                    )
+
+                    green_slot = cv2.bitwise_and(
+                        green_mask,
+                        green_gate
+                    )
+
+                    green_slot = cv2.morphologyEx(
+                        green_slot,
+                        cv2.MORPH_OPEN,
+                        color_kernel
+                    )
+
+                    green_contours, _ = cv2.findContours(
+                        green_slot,
+                        cv2.RETR_EXTERNAL,
+                        cv2.CHAIN_APPROX_SIMPLE
+                    )
+
+                    if green_contours:
+
+                        largest = max(
+                            green_contours,
+                            key=cv2.contourArea
+                        )
+
+                        gm = cv2.moments(largest)
+
+                        if gm["m00"] > 0:
+
+                            gx = gm["m10"] / gm["m00"]
+                            gy = gm["m01"] / gm["m00"]
+
+                        else:
+                            gx, gy = green_center_est
+
+                    else:
+                        # 绿色候选缺失时使用几何预测中心
+                        gx, gy = green_center_est
+
+                    # ==================================
+                    # 8. 检测成功，记录调试信息
+                    # ==================================
+
+                    detected = True
+
+                    self.traffic_light_debug_detection = (
+                        self.img,
+                        (
+                            x + x1,
+                            y + y1,
+                            w,
+                            h
+                        ),
+                        (
+                            (rx + x1, ry + y1),
+                            (yx + x1, yy + y1),
+                            (gx + x1, gy + y1)
+                        )
+                    )
+
+                    debug_print(
+                        f"红绿灯定位成功: "
+                        f"x={x+x1}, y={y+y1}, "
+                        f"w={w}, h={h}, "
+                        f"深色对比度={contrast:.1f}"
+                    )
+
+                    break
+
+                if detected:
+                    break
+
+            # ==========================================
+            # 9. 保留原来的多帧确认机制
+            # ==========================================
+
+            confirm_frames = max(
+                1,
+                int(
+                    self.bike_args.traffic_light_confirm_frames
+                )
+            )
+
+            history = self.traffic_black_area_list
+
+            history.append(1 if detected else 0)
+
+            if len(history) > confirm_frames:
+                history.pop(0)
+
+            if len(history) < confirm_frames:
+                return TRAFFIC_LIGHT_NONE
+
+            success_ratio = (
+                sum(history) / len(history)
+            )
+
+            debug_print(
+                f"红绿灯检测: {detected}, "
+                f"连续帧成功比例: {success_ratio:.2f}"
+            )
+
+            if success_ratio >= 1.0:
+                return TRAFFIC_LIGHT_RED
+
+            return TRAFFIC_LIGHT_NONE
+
+        except Exception as e:
+
+            debug_print(
+                f"红绿灯检测异常: {e}"
+            )
+
+            return TRAFFIC_LIGHT_NONE
 
     def traffic_light_detect_task(self):
         """确认红灯后停车，再确认绿灯并通知控制端启动。"""
@@ -2011,7 +2506,7 @@ class Bike_class:
         if not self.waiting_for_green:
             expected_sign = TRAFFIC_LIGHT_RED
             self.last_traffic_light_sign = TRAFFIC_LIGHT_RED
-            traffic_light_sign = self.img_traffic_light_detect_timeplus()
+            traffic_light_sign = self.img_traffic_light_detect_time()
             if traffic_light_sign == expected_sign:
                 if traffic_light_sign == self.last_traffic_light_sign:
                     self.catch_traffic_light_time += 1
