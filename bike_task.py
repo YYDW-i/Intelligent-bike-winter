@@ -2037,15 +2037,7 @@ class Bike_class:
             return TRAFFIC_LIGHT_NONE
 
     def img_traffic_light_detect_timepro(self):
-        """
-        红绿灯检测：
-        1. 提取红、黄灯候选
-        2. 根据灯位关系进行配对
-        3. 在配对区域内验证深色外壳
-        4. 在上方预期灯位寻找绿色候选
-        5. 多帧确认后返回
-        """
-
+     
         self.traffic_light_debug_detection = None
 
         # ROI：原图坐标
@@ -2165,13 +2157,6 @@ class Bike_class:
                     ):
                         continue
 
-                    # 灯位应近似圆形
-                    if not (
-                        0.5 <= bw / bh <= 1.8
-                        and 15 <= by < 170
-                    ):
-                        continue
-
                     moments = cv2.moments(contour)
 
                     if moments["m00"] <= 0:
@@ -2208,14 +2193,7 @@ class Bike_class:
                     # 检查纵向距离和横向对齐
                     if not (
                         20 <= gap <= 65
-                        and abs(yx - rx) < min(
-                            18, 0.45 * gap
-                        )
                     ):
-                        continue
-
-                    # 两个灯的面积不应差异过大
-                    if max(ya, ra) / min(ya, ra) > 2.5:
                         continue
 
                     score = (
@@ -2229,6 +2207,8 @@ class Bike_class:
 
             # 优先验证较可信的灯位配对
             pairs.sort(reverse=True)
+
+            debug_print(f"红黄灯配对数量: {len(pairs)}")
 
             detected = False
 
@@ -2303,6 +2283,8 @@ class Bike_class:
                     reverse=True
                 )
 
+                debug_print(f"深色轮廓数量: {len(contours)}")
+
                 for contour in contours[:6]:
 
                     area = cv2.contourArea(contour)
@@ -2341,46 +2323,7 @@ class Bike_class:
                     ):
                         continue
 
-                    # ==================================
-                    # 6. 深色外壳亮度对比验证
-                    # ==================================
-
-                    # 检查灯壳是否明显暗于左右背景
-                    trim = max(
-                        2,
-                        round(w * 0.14)
-                    )
-
-                    inside = value[
-                        y:y+h,
-                        x+trim:x+w-trim
-                    ]
-
-                    left = value[
-                        y:y+h,
-                        max(0, x-15):max(0, x-4)
-                    ]
-
-                    right = value[
-                        y:y+h,
-                        min(value.shape[1], x+w+4):
-                        min(value.shape[1], x+w+15)
-                    ]
-
-                    if not (
-                        inside.size
-                        and left.size
-                        and right.size
-                    ):
-                        continue
-
-                    contrast = (
-                        (np.median(left) + np.median(right)) / 2
-                        - np.median(inside)
-                    )
-
-                    if contrast < 40:
-                        continue
+                    debug_print("红绿灯外壳验证成功!")
 
                     # ==================================
                     # 7. 只在上方灯位寻找绿色候选
@@ -2468,7 +2411,6 @@ class Bike_class:
                         f"红绿灯定位成功: "
                         f"x={x+x1}, y={y+y1}, "
                         f"w={w}, h={h}, "
-                        f"深色对比度={contrast:.1f}"
                     )
 
                     break
@@ -2517,6 +2459,157 @@ class Bike_class:
                 f"红绿灯检测异常: {e}"
             )
 
+            return TRAFFIC_LIGHT_NONE
+
+    def img_traffic_light_detect_timeplate(self):
+        """通过ROI和多尺度模板匹配检测红绿灯"""
+
+        self.traffic_light_debug_detection = None
+
+        if self.img is None:
+            return TRAFFIC_LIGHT_NONE
+
+        try:
+            # 1. ROI参数：通过修改x1调整触发位置
+            y1, y2, x1, x2 = 0, 200, 425, 550
+
+            # 2. 模板匹配阈值
+            match_threshold = 0.75
+
+            traffic_roi = self.img[y1:y2, x1:x2]
+
+            if traffic_roi.size == 0:
+                return TRAFFIC_LIGHT_NONE
+
+            traffic_gray = cv2.cvtColor(
+                traffic_roi,
+                cv2.COLOR_BGR2GRAY
+            )
+
+            # 3. 首次调用时读取模板
+            # 后续帧直接使用缓存
+            if not hasattr(self, "_traffic_light_template_gray"):
+
+                template_path = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "traffic_light_template.png"
+                )
+
+                template = cv2.imread(
+                    template_path,
+                    cv2.IMREAD_GRAYSCALE
+                )
+
+                if template is None:
+                    debug_print(f"模板读取失败: {template_path}")
+                    return TRAFFIC_LIGHT_NONE
+
+                self._traffic_light_template_gray = template
+
+            template = self._traffic_light_template_gray
+
+            # 4. 多尺度模板匹配
+            best_score = -1.0
+            best_box = None
+            best_scale = None
+
+            for scale in np.arange(0.75, 1.50, 0.04):
+
+                w = int(round(template.shape[1] * scale))
+                h = int(round(template.shape[0] * scale))
+
+                if (
+                    w < 8 or h < 16
+                    or w > traffic_gray.shape[1]
+                    or h > traffic_gray.shape[0]
+                ):
+                    continue
+
+                resized = cv2.resize(
+                    template,
+                    (w, h),
+                    interpolation=(
+                        cv2.INTER_AREA if scale < 1
+                        else cv2.INTER_LINEAR
+                    )
+                )
+
+                if resized.std() < 3:
+                    continue
+
+                result = cv2.matchTemplate(
+                    traffic_gray,
+                    resized,
+                    cv2.TM_CCOEFF_NORMED
+                )
+
+                _, score, _, location = cv2.minMaxLoc(result)
+
+                if not np.isfinite(score):
+                    continue
+
+                if score > best_score:
+
+                    best_score = float(score)
+                    best_scale = float(scale)
+
+                    # ROI坐标还原为原图坐标
+                    best_box = (
+                        location[0] + x1,
+                        location[1] + y1,
+                        w,
+                        h
+                    )
+
+            # 5. 当前帧是否匹配成功
+
+            debug_print(f"模板匹配：score={best_score:.3f}")
+            detected = (
+                best_box is not None
+                and best_score >= match_threshold
+            )
+
+            self.traffic_light_match_score = best_score
+
+            if detected:
+
+                x, y, w, h = best_box
+
+                # 估计三个灯位中心，用于兼容原调试界面
+                # 注意：不是实际颜色检测结果
+                self.traffic_light_debug_detection = (
+                    self.img,
+                    (x, y, w, h),
+                    (
+                        (x + w/2, y + h*0.80),
+                        (x + w/2, y + h*0.50),
+                        (x + w/2, y + h*0.20),
+                    )
+                )
+
+            # 6. 保留原来的多帧确认机制
+            confirm_frames = max(
+                1,
+                int(self.bike_args.traffic_light_confirm_frames)
+            )
+
+            history = self.traffic_black_area_list
+            history.append(1 if detected else 0)
+
+            if len(history) > confirm_frames:
+                del history[:-confirm_frames]
+
+            debug_print(
+                f"当前帧={detected}, "
+            )
+
+            if len(history) == confirm_frames and all(history):
+                return TRAFFIC_LIGHT_RED
+
+            return TRAFFIC_LIGHT_NONE
+
+        except Exception as e:
+            debug_print(f"红绿灯模板匹配异常: {e}")
             return TRAFFIC_LIGHT_NONE
 
     def traffic_light_detect_task(self):
