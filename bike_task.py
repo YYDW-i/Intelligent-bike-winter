@@ -168,7 +168,7 @@ class Bike_args:
         #self.black_upper = np.array([120,180,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
-        self.traffic_light_min_area = 20
+        self.traffic_light_min_area = 200
 
         #self.traffic_time_black_area = 330  #中午的红绿灯黑色阈值
         self.traffic_time_black_area = 500 #350      #下午晚的红绿灯黑色阈值
@@ -1698,31 +1698,22 @@ class Bike_class:
 
     # ===== 当前正式比赛任务 =====
     def img_traffic_light_detect(self):
-        """红灯不便于直接检测，只检测绿灯"""
+        """检测绿灯"""
         if self.img is None:
             return TRAFFIC_LIGHT_NONE
 
         try:
-            traffic_hsv = cv2.cvtColor(self.img, cv2.COLOR_BGR2HSV)
-            red_mask1 = cv2.inRange(
-                traffic_hsv,
-                self.bike_args.red_low1,
-                self.bike_args.red_up1,
-            )
-            red_mask2 = cv2.inRange(
-                traffic_hsv,
-                self.bike_args.red_low2,
-                self.bike_args.red_up2,
-            )
-            red_mask = cv2.bitwise_or(red_mask1, red_mask2)
+            traffic_roi = self.img[
+                0:100,
+                400:self.img.shape[1]
+            ]
+            traffic_hsv = cv2.cvtColor(traffic_roi, cv2.COLOR_BGR2HSV)
             green_mask = cv2.inRange(
                 traffic_hsv,
-                self.bike_args.green_low,
-                self.bike_args.green_upper,
+                (30,20,220),
+                (80,255,255),
             )
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
-            red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, kernel)
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -1733,7 +1724,7 @@ class Bike_class:
                     cv2.CHAIN_APPROX_SIMPLE,
                 )
                 return max((cv2.contourArea(contour) for contour in contours), default=0.0)
-            red_area = max_contour_area(red_mask)
+            
             green_area = max_contour_area(green_mask)
             min_area = self.bike_args.traffic_light_min_area
 
@@ -2676,7 +2667,19 @@ class Bike_class:
             if traffic_light_sign == expected_sign:
                 if traffic_light_sign == self.last_traffic_light_sign:
                     self.catch_traffic_light_time += 1
-
+                else:
+                    self.last_traffic_light_sign = traffic_light_sign
+                    self.catch_traffic_light_time = 0
+            else:
+                self.last_traffic_light_sign = traffic_light_sign
+                self.catch_traffic_light_time = 0
+        else:
+            expected_sign = TRAFFIC_LIGHT_GREEN
+            self.last_traffic_light_sign = TRAFFIC_LIGHT_GREEN
+            traffic_light_sign = self.img_traffic_light_detect()
+            if traffic_light_sign == expected_sign:
+                if traffic_light_sign == self.last_traffic_light_sign:
+                    self.catch_traffic_light_time += 1
                 else:
                     self.last_traffic_light_sign = traffic_light_sign
                     self.catch_traffic_light_time = 0
@@ -2684,11 +2687,11 @@ class Bike_class:
                 self.last_traffic_light_sign = traffic_light_sign
                 self.catch_traffic_light_time = 0
 
-        if self.catch_traffic_light_time < 1:
+        if self.catch_traffic_light_time < 1 and not self.waiting_for_green:
             return False
-        elif self.wait_green_time !=-1 and time.monotonic() - self.wait_green_time >= 10+1:
+        elif (self.waiting_for_green and self.catch_traffic_light_time >= 1 ) or (self.wait_green_time != -1 and time.monotonic() - self.wait_green_time >= 10 + 1):
             self.ser.write(self.bike_args.traffic_light_start_data)
-            self.waiting_for_green = False
+            self.waiting_for_green = False 
             self.task = TASK_OBSTACLE
             debug_print("连续检测到绿灯，发送启动指令")
             return True
@@ -2701,6 +2704,7 @@ class Bike_class:
             self.waiting_for_green = True
 
             self.wait_green_time = time.monotonic()
+            self.catch_traffic_light_time = 0
 
             debug_print("连续检测到红灯，发送停车指令")
         
