@@ -168,7 +168,7 @@ class Bike_args:
         #self.black_upper = np.array([120,180,150])
 
         # 红绿灯检测；以下数值均为待实车标定的初值
-        self.traffic_light_min_area = 200
+        self.traffic_light_min_area = 10
 
         #self.traffic_time_black_area = 330  #中午的红绿灯黑色阈值
         self.traffic_time_black_area = 500 #350      #下午晚的红绿灯黑色阈值
@@ -177,19 +177,20 @@ class Bike_args:
         self.stop_yellow_area = 0.04  # 中午的停车线面积占比阈值
         #self.stop_yellow_area = 1       # 下午晚的停车线面积占比阈值
  
-        self.traffic_light_confirm_frames = 1
+        self.traffic_light_confirm_frames = 2
 
         # 巡线参数
         self.find_current_x_delta_x = 200  # 动态中心左右两侧的粗搜索半宽
         self.shifted_x = 17  # 跟随单侧边线时的基础横向偏移
 
         # 锥桶检测参数
-        self.block_detect_y = 120
+        self.block_detect_y = 130
         self.block_detect_delta_y = 50  # ROI纵向范围为[100, 180)
         self.block_h_upper = 20  # 锥桶轮廓最小高度
 
         # 减速带和停止线共用的黄色横线检测参数
         self.stop_line1_detect_y = 250
+        self.stop_wait_time = -1
 
         # 减速带检测参数
         self.horizontal_line_hough_threshold = 140  
@@ -197,9 +198,9 @@ class Bike_args:
         self.horizontal_line_max_gap = 10
 
         # 停止线检测参数
-        self.horizontal_stopline_hough_threshold = 50  #投票阈值
-        self.horizontal_stopline_min_length = 200  #检测到的直线至少多长
-        self.horizontal_stopline_max_gap = 30  #允许线段断开多远
+        self.horizontal_stopline_hough_threshold = 100  #投票阈值
+        self.horizontal_stopline_min_length = 350  #检测到的直线至少多长
+        self.horizontal_stopline_max_gap = 10  #允许线段断开多远
 
         # 减速带提取参数
         self.horizontal_line_min_span = 50
@@ -207,10 +208,10 @@ class Bike_args:
 
         # 停止线提取参数
         self.horizontal_stopline_min_span = 200   #最小跨度
-        self.horizontal_stopline_max_angle_deg = 5   #最大角度偏差
+        self.horizontal_stopline_max_angle_deg = 3   #最大角度偏差
 
         #检测重复帧数
-        self.yellow_line_confirm_frames = 2
+        self.yellow_line_confirm_frames = 1
 
         # 下位机数据包；复用关系必须在联调时与控制端确认
         self.block_avoid_data = struct.pack("!BB", 0xA5, 0x01)  #减速指令
@@ -1704,14 +1705,14 @@ class Bike_class:
 
         try:
             traffic_roi = self.img[
-                0:100,
-                400:self.img.shape[1]
+                0:150,
+                500:self.img.shape[1]
             ]
             traffic_hsv = cv2.cvtColor(traffic_roi, cv2.COLOR_BGR2HSV)
             green_mask = cv2.inRange(
                 traffic_hsv,
-                (30,20,220),
-                (80,255,255),
+                (20,200,80),
+                (100,255,200),
             )
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_OPEN, kernel)
@@ -2032,7 +2033,7 @@ class Bike_class:
         self.traffic_light_debug_detection = None
 
         # ROI：原图坐标
-        y1, y2, x1, x2 = 0, 200, 400, 550
+        y1, y2, x1, x2 = 0, 300, 450, 550
 
         if self.img is None:
             return TRAFFIC_LIGHT_NONE
@@ -2055,7 +2056,7 @@ class Bike_class:
             # 黄色：适当降低饱和度下限
             yellow_mask = cv2.inRange(
                 traffic_hsv,
-                (8, 55, 95),
+                (4, 55, 95),
                 (36, 255, 255)
             )
 
@@ -2465,7 +2466,7 @@ class Bike_class:
             y1, y2, x1, x2 = 0, 200, 425, 550
 
             # 2. 模板匹配阈值
-            match_threshold = 0.75
+            match_threshold = 0.5
 
             traffic_roi = self.img[y1:y2, x1:x2]
 
@@ -2663,7 +2664,7 @@ class Bike_class:
         if not self.waiting_for_green:
             expected_sign = TRAFFIC_LIGHT_RED
             self.last_traffic_light_sign = TRAFFIC_LIGHT_RED
-            traffic_light_sign = self.img_traffic_light_detect_time()
+            traffic_light_sign = self.img_traffic_light_detect_timeplate()
             if traffic_light_sign == expected_sign:
                 if traffic_light_sign == self.last_traffic_light_sign:
                     self.catch_traffic_light_time += 1
@@ -4326,6 +4327,7 @@ class Bike_class:
         debug_print(f"减速等待{self.bike_args.speed_bump_slowdown_seconds:g}秒结束，发送加速指令")
         self.speed_bump_slowdown_start_time = None
         self.task = TASK_STOP_LINE
+        self.stop_wait_time = time.monotonic()
         debug_print(f"self.task:{self.task}")
         return True
 
@@ -4334,7 +4336,8 @@ class Bike_class:
         if self.task != TASK_STOP_LINE:
             self.stop_line_times = 0
             return False
-
+        if time.monotonic() - self.stop_wait_time < 13:
+            return False
         # 必须先观察到减速带离开检测ROI，再允许同一套黄色目标检测器识别终点线。
         if self.wait_speed_bump_clear_flag == 1:
             if not self.img_stop_line_detect():
